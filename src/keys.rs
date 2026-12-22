@@ -8,14 +8,26 @@ use core::ffi::{c_char, CStr};
 use core::str::FromStr;
 
 use key_utils::Secp256k1PublicKey;
-use noise_sv2::SignatureNoiseMessage;
+use noise_sv2::{CertificateError, SignatureNoiseMessage};
 use secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
 
 use crate::ffi::{guard, input, output, ret};
 use crate::{
-    SV2_FFI_CERTIFICATE_SIZE, SV2_FFI_ERR_CERT, SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW,
+    SV2_FFI_CERTIFICATE_SIZE, SV2_FFI_ERR_CERT, SV2_FFI_ERR_CERT_EXPIRED, SV2_FFI_ERR_CERT_NOT_YET_VALID,
+    SV2_FFI_ERR_CERT_VERSION, SV2_FFI_ERR_CERT_WINDOW, SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW,
     SV2_FFI_OK,
 };
+
+/// The code of the check a certificate failed.
+pub(crate) fn cert_err(e: CertificateError) -> i32 {
+    match e {
+        CertificateError::UnsupportedVersion { .. } => SV2_FFI_ERR_CERT_VERSION,
+        CertificateError::InvalidSignature => SV2_FFI_ERR_CERT,
+        CertificateError::EmptyValidityWindow { .. } => SV2_FFI_ERR_CERT_WINDOW,
+        CertificateError::NotYetValid { .. } => SV2_FFI_ERR_CERT_NOT_YET_VALID,
+        CertificateError::Expired { .. } => SV2_FFI_ERR_CERT_EXPIRED,
+    }
+}
 
 // secp256k1 does not clear a SecretKey or a Keypair when it drops one, so
 // each copy of the secret made here is erased before it goes, as noise_sv2
@@ -156,12 +168,15 @@ pub unsafe extern "C" fn sv2_ffi_certificate_sign(
 }
 
 /// Check a certificate the way an initiator does during the handshake: it
-/// must be signed by `authority_pk` for `static_pk` (32 bytes each, x-only),
-/// and `now` (unix seconds) must be inside its validity window, give or
-/// take `SV2_FFI_CERTIFICATE_TIME_LEEWAY`; its version must be the
-/// supported one.  Returns `SV2_FFI_OK`, `SV2_FFI_ERR_CERT` for a
-/// certificate that fails any of it, or `SV2_FFI_ERR_INVALID` for a key
-/// that is not an x-only public key.
+/// must have the supported version and be signed by `authority_pk` for
+/// `static_pk` (32 bytes each, x-only), and `now` (unix seconds) must be
+/// inside its validity window, give or take
+/// `SV2_FFI_CERTIFICATE_TIME_LEEWAY`.  The checks run in that order, and
+/// the first one that fails is the one returned: `SV2_FFI_ERR_CERT_VERSION`,
+/// `SV2_FFI_ERR_CERT`, then `SV2_FFI_ERR_CERT_WINDOW`,
+/// `SV2_FFI_ERR_CERT_NOT_YET_VALID` or `SV2_FFI_ERR_CERT_EXPIRED`.  Returns
+/// `SV2_FFI_OK` for a certificate that passes them all, or
+/// `SV2_FFI_ERR_INVALID` for a key that is not an x-only public key.
 ///
 /// # Safety
 /// `certificate` must point at `SV2_FFI_CERTIFICATE_SIZE` readable bytes,
@@ -189,7 +204,32 @@ pub unsafe extern "C" fn sv2_ffi_certificate_verify(
             SignatureNoiseMessage::from(cert)
                 .verify_with_now(&s, &a, now)
                 .map(|()| SV2_FFI_OK)
-                .map_err(|_| SV2_FFI_ERR_CERT)
+                .map_err(cert_err)
+        })())
+    })
+}
+
+/// The time check of `sv2_ffi_certificate_verify()` alone: whether `now`
+/// (unix seconds) is inside the certificate's validity window, give or
+/// take `SV2_FFI_CERTIFICATE_TIME_LEEWAY`.  Returns `SV2_FFI_OK`,
+/// `SV2_FFI_ERR_CERT_WINDOW`, `SV2_FFI_ERR_CERT_NOT_YET_VALID` or
+/// `SV2_FFI_ERR_CERT_EXPIRED`.  It says nothing about who signed the
+/// certificate: a server uses it on its own certificate, to tell when to
+/// get the next one.
+///
+/// # Safety
+/// `certificate` must point at `SV2_FFI_CERTIFICATE_SIZE` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_certificate_check_validity_window(certificate: *const u8, now: u32) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let cert = unsafe { input(certificate, SV2_FFI_CERTIFICATE_SIZE)? };
+            let cert: [u8; SV2_FFI_CERTIFICATE_SIZE] = cert.try_into().map_err(|_| SV2_FFI_ERR_INVALID)?;
+            SignatureNoiseMessage::from(cert)
+                .check_validity_window(now)
+                .map(|()| SV2_FFI_OK)
+                .map_err(cert_err)
         })())
     })
 }

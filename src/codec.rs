@@ -25,10 +25,11 @@ use noise_sv2::{Initiator, Responder, SignatureNoiseMessage, AEAD_MAC_LEN};
 use secp256k1::{Keypair, Secp256k1};
 
 use crate::ffi::{guard, input, obj, obj_mut, output, ret};
+use crate::keys::cert_err;
 use crate::messages::{self, Sv2FfiMessage};
 use crate::{
-    SV2_FFI_ACT1_SIZE, SV2_FFI_ACT2_SIZE, SV2_FFI_CERTIFICATE_SIZE, SV2_FFI_ERR_CERT, SV2_FFI_ERR_CRYPTO,
-    SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_ERR_STATE, SV2_FFI_NEED_MORE, SV2_FFI_OK,
+    SV2_FFI_ACT1_SIZE, SV2_FFI_ACT2_SIZE, SV2_FFI_CERTIFICATE_SIZE, SV2_FFI_ERR_CRYPTO, SV2_FFI_ERR_INTERNAL,
+    SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_ERR_STATE, SV2_FFI_NEED_MORE, SV2_FFI_OK,
 };
 
 enum Role {
@@ -273,15 +274,65 @@ pub unsafe extern "C" fn sv2_ffi_noise_responder_step1(n: *mut Sv2FfiNoise, act1
     })
 }
 
-/// Initiator: consume act 2 (234 bytes).  `now` (unix seconds) is checked
-/// against the certificate's validity.  `SV2_FFI_ERR_CERT` means the
-/// responder could not be authenticated with the pinned authority key at
-/// `now`.
+/// The certificate a responder presented to
+/// `sv2_ffi_noise_initiator_step2()`.  The validity window is given twice:
+/// inside `certificate`, the form `sv2_ffi_certificate_verify()` takes, and
+/// read out of it, so that a caller does not have to know the layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Sv2FfiCertificate {
+    /// The certificate as the responder sent it
+    pub certificate: [u8; SV2_FFI_CERTIFICATE_SIZE],
+    /// Its version
+    pub version: u16,
+    /// Start of its validity (unix seconds)
+    pub valid_from: u32,
+    /// End of its validity (unix seconds)
+    pub not_valid_after: u32,
+    /// The responder's static public key (x-only), which the signature
+    /// covers; all zero for a certificate that was refused
+    pub static_pk: [u8; 32],
+    /// The authority public key (x-only) the signature was verified with,
+    /// the one the initiator was created with; all zero for a certificate
+    /// that was refused
+    pub authority_pk: [u8; 32],
+}
+
+impl Sv2FfiCertificate {
+    fn new(m: SignatureNoiseMessage, static_pk: [u8; 32], authority_pk: [u8; 32]) -> Self {
+        Self {
+            certificate: m.into(),
+            version: m.version,
+            valid_from: m.valid_from,
+            not_valid_after: m.not_valid_after,
+            static_pk,
+            authority_pk,
+        }
+    }
+}
+
+/// Initiator: consume act 2 (234 bytes).  The responder's certificate is
+/// verified with the pinned authority key at `now` (unix seconds), as
+/// `sv2_ffi_certificate_verify()` does and with its codes: one of the
+/// `SV2_FFI_ERR_CERT*` means the responder was not authenticated, and why.
+/// On success the session is in transport mode, and `*certificate_out`
+/// (when not NULL) is the certificate that was accepted, to log or to tell
+/// when it runs out.  With one of the `SV2_FFI_ERR_CERT*` it is the
+/// certificate that was refused, without the keys: with `SV2_FFI_ERR_CERT`
+/// or `SV2_FFI_ERR_CERT_VERSION` nothing vouches for it, and with the other
+/// three the authority signed the window it has.  Any other return leaves
+/// it as it was.
 ///
 /// # Safety
-/// `n` must be a live session and `act2` must point at 234 readable bytes.
+/// `n` must be a live session, `act2` must point at 234 readable bytes and
+/// `certificate_out` must be NULL or writable.
 #[no_mangle]
-pub unsafe extern "C" fn sv2_ffi_noise_initiator_step2(n: *mut Sv2FfiNoise, act2: *const u8, now: u32) -> i32 {
+pub unsafe extern "C" fn sv2_ffi_noise_initiator_step2(
+    n: *mut Sv2FfiNoise,
+    act2: *const u8,
+    now: u32,
+    certificate_out: *mut Sv2FfiCertificate,
+) -> i32 {
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
             // SAFETY: forwarded to the caller
@@ -290,16 +341,31 @@ pub unsafe extern "C" fn sv2_ffi_noise_initiator_step2(n: *mut Sv2FfiNoise, act2
             msg.copy_from_slice(act2);
             match core::mem::replace(&mut n.role, Role::Dead) {
                 Role::InitiatorSent(h) => match h.step_2_with_now(msg, now) {
-                    Ok((transport, _certificate)) => {
+                    Ok((transport, certificate)) => {
                         let (encrypt, decrypt) = transport.split();
                         n.role = Role::Transport {
                             encrypt,
                             decrypt: Some(decrypt),
                         };
+                        // SAFETY: forwarded to the caller
+                        if let Some(out) = unsafe { certificate_out.as_mut() } {
+                            *out = Sv2FfiCertificate::new(
+                                certificate.signature_noise_message,
+                                certificate.server_static_pubkey.serialize(),
+                                certificate.authority_pubkey.serialize(),
+                            );
+                        }
                         Ok(SV2_FFI_OK)
                     }
-                    Err(codec_sv2::Error::NoiseSv2Error(noise_sv2::Error::InvalidCertificate { .. })) => {
-                        Err(SV2_FFI_ERR_CERT)
+                    Err(codec_sv2::Error::NoiseSv2Error(noise_sv2::Error::InvalidCertificate {
+                        signature_noise_message,
+                        reason,
+                    })) => {
+                        // SAFETY: forwarded to the caller
+                        if let Some(out) = unsafe { certificate_out.as_mut() } {
+                            *out = Sv2FfiCertificate::new(signature_noise_message, [0; 32], [0; 32]);
+                        }
+                        Err(cert_err(reason))
                     }
                     Err(codec_sv2::Error::NoiseSv2Error(noise_sv2::Error::Aead(_)))
                     | Err(codec_sv2::Error::AeadError(_)) => Err(SV2_FFI_ERR_CRYPTO),
@@ -541,7 +607,7 @@ mod tests {
                 SV2_FFI_OK
             );
             assert_eq!(
-                sv2_ffi_noise_initiator_step2(i, act2.as_ptr(), 1_760_000_000),
+                sv2_ffi_noise_initiator_step2(i, act2.as_ptr(), 1_760_000_000, core::ptr::null_mut()),
                 SV2_FFI_OK
             );
             assert!(sv2_ffi_noise_is_transport(r) && sv2_ffi_noise_is_transport(i));

@@ -89,21 +89,32 @@ static void test_certificate(void) {
 	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from - leeway), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, until + leeway), SV2_FFI_OK);
 	// outside its window
-	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from - leeway - 1), SV2_FFI_ERR_CERT);
-	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, until + leeway + 1), SV2_FFI_ERR_CERT);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from - leeway - 1),
+	         SV2_FFI_ERR_CERT_NOT_YET_VALID);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, until + leeway + 1), SV2_FFI_ERR_CERT_EXPIRED);
 	// for another static key, or by another authority
 	CHECK_EQ(sv2_ffi_certificate_verify(cert, other_pk, authority_pk, from), SV2_FFI_ERR_CERT);
 	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, other_pk, from), SV2_FFI_ERR_CERT);
-	// changed after it was signed
+	// changed after it was signed: the signature is checked before the
+	// window, so the time does not matter
 	cert[2] ^= 1;
 	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_ERR_CERT);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, until + 86400), SV2_FFI_ERR_CERT);
 	cert[2] ^= 1;
-	// another version than the supported one
+	// another version, which is checked first
 	cert[0] ^= 1;
-	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_ERR_CERT);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_ERR_CERT_VERSION);
 	// a window that ends before it starts is signed as asked, and holds no time
 	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, static_pk, until, from, cert), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_ERR_CERT);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_ERR_CERT_WINDOW);
+	CHECK_EQ(sv2_ffi_certificate_check_validity_window(cert, from), SV2_FFI_ERR_CERT_WINDOW);
+	// the time check alone does not look at the signature
+	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, static_pk, from, until, cert), SV2_FFI_OK);
+	cert[73] ^= 1;
+	CHECK_EQ(sv2_ffi_certificate_check_validity_window(cert, from), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_certificate_check_validity_window(cert, from - leeway - 1), SV2_FFI_ERR_CERT_NOT_YET_VALID);
+	CHECK_EQ(sv2_ffi_certificate_check_validity_window(cert, until + leeway + 1), SV2_FFI_ERR_CERT_EXPIRED);
+	CHECK_EQ(sv2_ffi_certificate_check_validity_window(NULL, from), SV2_FFI_ERR_INVALID);
 
 	CHECK_EQ(sv2_ffi_certificate_sign(zero, static_pk, from, until, cert), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_certificate_sign(NULL, static_pk, from, until, cert), SV2_FFI_ERR_INVALID);
@@ -136,7 +147,23 @@ static int handshake_at(struct Sv2FfiNoise **server, struct Sv2FfiNoise **miner,
 	if (!*server || !*miner) return SV2_FFI_ERR_INVALID;
 	if ((r = sv2_ffi_noise_initiator_step0(*miner, act1)) != SV2_FFI_OK) return r;
 	if ((r = sv2_ffi_noise_responder_step1(*server, act1, act2)) != SV2_FFI_OK) return r;
-	return sv2_ffi_noise_initiator_step2(*miner, act2, checked_at);
+	return sv2_ffi_noise_initiator_step2(*miner, act2, checked_at, NULL);
+}
+
+// What a miner that pins the authority gets from a responder built from
+// `static_sk` and `cert`, at `now`.
+static int refused(const uint8_t *static_sk, const uint8_t *cert, uint32_t now, Sv2FfiCertificate *out) {
+	uint8_t act1[SV2_FFI_ACT1_SIZE], act2[SV2_FFI_ACT2_SIZE];
+	struct Sv2FfiNoise *server = sv2_ffi_noise_responder_new(static_sk, cert);
+	struct Sv2FfiNoise *miner = sv2_ffi_noise_initiator_new(authority_pk);
+	int r = SV2_FFI_ERR_INTERNAL;
+
+	if (server && miner && sv2_ffi_noise_initiator_step0(miner, act1) == SV2_FFI_OK &&
+	    sv2_ffi_noise_responder_step1(server, act1, act2) == SV2_FFI_OK)
+		r = sv2_ffi_noise_initiator_step2(miner, act2, now, out);
+	sv2_ffi_noise_free(server);
+	sv2_ffi_noise_free(miner);
+	return r;
 }
 
 static int handshake(struct Sv2FfiNoise **server, struct Sv2FfiNoise **miner, const uint8_t *pinned) {
@@ -148,6 +175,8 @@ static void test_handshake(void) {
 	struct Sv2FfiNoise *server, *miner;
 	uint8_t other_sk[32], other_pk[32], act1[SV2_FFI_ACT1_SIZE], act2[SV2_FFI_ACT2_SIZE], wire[256];
 	uint8_t static_sk[32], static_pk[32], zero[32] = {0}, cert[SV2_FFI_CERTIFICATE_SIZE];
+	Sv2FfiCertificate accepted, untouched;
+	uint8_t bad[SV2_FFI_CERTIFICATE_SIZE];
 	uint32_t now = (uint32_t)time(NULL), consumed = 99;
 	Sv2FfiMessage m;
 
@@ -164,7 +193,10 @@ static void test_handshake(void) {
 	CHECK(!sv2_ffi_noise_is_transport(miner));
 	sv2_ffi_noise_free(server);
 	sv2_ffi_noise_free(miner);
-	CHECK_EQ(handshake_at(&server, &miner, authority_pk, 60, now, now + 3600), SV2_FFI_ERR_CERT);
+	CHECK_EQ(handshake_at(&server, &miner, authority_pk, 60, now, now + 3600), SV2_FFI_ERR_CERT_EXPIRED);
+	sv2_ffi_noise_free(server);
+	sv2_ffi_noise_free(miner);
+	CHECK_EQ(handshake_at(&server, &miner, authority_pk, 60, now + 3600, now), SV2_FFI_ERR_CERT_NOT_YET_VALID);
 	sv2_ffi_noise_free(server);
 	sv2_ffi_noise_free(miner);
 	// a window of one second still has the crate's leeway around it
@@ -190,9 +222,28 @@ static void test_handshake(void) {
 	CHECK(server != NULL && miner != NULL);
 	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now), SV2_FFI_ERR_CERT);
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now, NULL), SV2_FFI_ERR_CERT);
 	sv2_ffi_noise_free(server);
 	sv2_ffi_noise_free(miner);
+
+	// a refused certificate is handed out too, with the reason and no keys
+	memset(&accepted, 0xaa, sizeof(accepted));
+	CHECK_EQ(refused(other_sk, cert, now, &accepted), SV2_FFI_ERR_CERT);
+	CHECK(memcmp(accepted.certificate, cert, sizeof(cert)) == 0);
+	CHECK_EQ(accepted.valid_from, now);
+	CHECK_EQ(accepted.not_valid_after, now + 3600);
+	CHECK(memcmp(accepted.static_pk, zero, 32) == 0 && memcmp(accepted.authority_pk, zero, 32) == 0);
+	CHECK_EQ(refused(static_sk, cert, now + 7200, &accepted), SV2_FFI_ERR_CERT_EXPIRED);
+	CHECK_EQ(accepted.not_valid_after, now + 3600);
+	CHECK_EQ(refused(static_sk, cert, now - 3600, NULL), SV2_FFI_ERR_CERT_NOT_YET_VALID);
+	// the responder sends whatever it was given: another version, and a
+	// window that ends before it starts
+	memcpy(bad, cert, sizeof(bad));
+	bad[0] ^= 1;
+	CHECK_EQ(refused(static_sk, bad, now, &accepted), SV2_FFI_ERR_CERT_VERSION);
+	CHECK_EQ(accepted.version, 1);
+	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, static_pk, now + 3600, now, bad), SV2_FFI_OK);
+	CHECK_EQ(refused(static_sk, bad, now, NULL), SV2_FFI_ERR_CERT_WINDOW);
 
 	// a responder that signs its own certificate, for development
 	server = sv2_ffi_noise_responder_new_with_authority(authority_sk, 3600, now);
@@ -200,7 +251,9 @@ static void test_handshake(void) {
 	CHECK(server != NULL && miner != NULL);
 	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now + 3600), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now, &accepted), SV2_FFI_OK);
+	CHECK_EQ(accepted.valid_from, now);
+	CHECK_EQ(accepted.not_valid_after, now + 3600);
 	CHECK(sv2_ffi_noise_is_transport(server) && sv2_ffi_noise_is_transport(miner));
 	sv2_ffi_noise_free(server);
 	sv2_ffi_noise_free(miner);
@@ -224,11 +277,38 @@ static void test_handshake(void) {
 	CHECK_EQ(sv2_ffi_noise_responder_step1(NULL, act1, act2), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_noise_responder_step1(server, NULL, act2), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, NULL), SV2_FFI_ERR_INVALID);
-	CHECK_EQ(sv2_ffi_noise_initiator_step2(server, act2, now), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(server, act2, now, NULL), SV2_FFI_ERR_STATE);
 	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_ERR_STATE);
-	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now), SV2_FFI_ERR_STATE);
+	// the certificate the miner accepted is the one the server was given
+	memset(&accepted, 0, sizeof(accepted));
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now, &accepted), SV2_FFI_OK);
+	CHECK(memcmp(accepted.certificate, cert, sizeof(cert)) == 0);
+	CHECK(memcmp(accepted.static_pk, static_pk, 32) == 0);
+	CHECK(memcmp(accepted.authority_pk, authority_pk, 32) == 0);
+	CHECK_EQ(accepted.version, 0);
+	CHECK_EQ(accepted.valid_from, now);
+	CHECK_EQ(accepted.not_valid_after, now + 3600);
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now, NULL), SV2_FFI_ERR_STATE);
+	// a return that is not about the certificate leaves the record alone:
+	// a step out of place, and an act 2 that was tampered with
+	memset(&accepted, 0xaa, sizeof(accepted));
+	memset(&untouched, 0xaa, sizeof(untouched));
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now, &accepted), SV2_FFI_ERR_STATE);
+	CHECK(memcmp(&accepted, &untouched, sizeof(accepted)) == 0);
+	sv2_ffi_noise_free(server);
+	sv2_ffi_noise_free(miner);
+	server = sv2_ffi_noise_responder_new(static_sk, cert);
+	miner = sv2_ffi_noise_initiator_new(authority_pk);
+	CHECK(server != NULL && miner != NULL);
+	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_OK);
+	act2[SV2_FFI_ACT2_SIZE - 1] ^= 1;
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now, &accepted), SV2_FFI_ERR_CRYPTO);
+	CHECK(memcmp(&accepted, &untouched, sizeof(accepted)) == 0);
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(NULL, act2, now, &accepted), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, NULL, now, &accepted), SV2_FFI_ERR_INVALID);
+	CHECK(memcmp(&accepted, &untouched, sizeof(accepted)) == 0);
 	sv2_ffi_noise_free(server);
 	sv2_ffi_noise_free(miner);
 }

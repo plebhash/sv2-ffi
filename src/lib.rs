@@ -88,9 +88,9 @@ pub const SV2_FFI_ERR_CRYPTO: i32 = -4;
 /// order, a message before the handshake completed, or a session a failure
 /// ended
 pub const SV2_FFI_ERR_STATE: i32 = -5;
-/// A certificate does not verify: it has another version, it is not signed
-/// by the authority key for the static key it is presented with, or `now`
-/// is outside its validity
+/// A certificate's signature does not verify: it was not signed by this
+/// authority key for the static key it is presented with.  Either key can
+/// be the cause, or the signature bytes
 pub const SV2_FFI_ERR_CERT: i32 = -7;
 /// A well-formed frame of a message this API has no record for, in the core
 /// protocol or in an extension the crates know; one of an extension they do
@@ -102,6 +102,20 @@ pub const SV2_FFI_ERR_UNSUPPORTED: i32 = -9;
 /// return a pointer return NULL instead, and those that return nothing
 /// return.
 pub const SV2_FFI_ERR_INTERNAL: i32 = -10;
+/// A certificate of a version other than the supported one (0).  The
+/// version is checked before the signature
+pub const SV2_FFI_ERR_CERT_VERSION: i32 = -11;
+/// A certificate whose validity window ends before it starts.  From
+/// `sv2_ffi_certificate_verify()` and `sv2_ffi_noise_initiator_step2()`,
+/// this and the two codes below are only reported once the signature has
+/// verified, so they are about timestamps the authority signed;
+/// `sv2_ffi_certificate_check_validity_window()` reports them without
+/// looking at the signature
+pub const SV2_FFI_ERR_CERT_WINDOW: i32 = -12;
+/// `now` is before a certificate's `valid_from`, beyond the leeway
+pub const SV2_FFI_ERR_CERT_NOT_YET_VALID: i32 = -13;
+/// `now` is after a certificate's `not_valid_after`, beyond the leeway
+pub const SV2_FFI_ERR_CERT_EXPIRED: i32 = -14;
 /// A frame of an extension the crates do not know.  A device ignores a
 /// frame like that, and a proxy forwards it when its channel_msg bit is
 /// set; this API hands out neither the extension type nor the frame
@@ -126,4 +140,6 @@ const _: () = {
     assert!(SV2_FFI_ACT2_SIZE == noise_sv2::INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE);
     assert!(SV2_FFI_CERTIFICATE_SIZE == noise_sv2::SIGNATURE_NOISE_MESSAGE_SIZE);
     assert!(SV2_FFI_CERTIFICATE_TIME_LEEWAY == noise_sv2::CERTIFICATE_TIME_LEEWAY);
+    // the doc of SV2_FFI_ERR_CERT_VERSION states the number
+    assert!(noise_sv2::CERTIFICATE_VERSION == 0);
 };

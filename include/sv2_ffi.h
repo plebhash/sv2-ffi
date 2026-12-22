@@ -83,9 +83,9 @@
 // ended
 #define SV2_FFI_ERR_STATE -5
 
-// A certificate does not verify: it has another version, it is not signed
-// by the authority key for the static key it is presented with, or `now`
-// is outside its validity
+// A certificate's signature does not verify: it was not signed by this
+// authority key for the static key it is presented with.  Either key can
+// be the cause, or the signature bytes
 #define SV2_FFI_ERR_CERT -7
 
 // A well-formed frame of a message this API has no record for, in the core
@@ -99,6 +99,24 @@
 // return a pointer return NULL instead, and those that return nothing
 // return.
 #define SV2_FFI_ERR_INTERNAL -10
+
+// A certificate of a version other than the supported one (0).  The
+// version is checked before the signature
+#define SV2_FFI_ERR_CERT_VERSION -11
+
+// A certificate whose validity window ends before it starts.  From
+// `sv2_ffi_certificate_verify()` and `sv2_ffi_noise_initiator_step2()`,
+// this and the two codes below are only reported once the signature has
+// verified, so they are about timestamps the authority signed;
+// `sv2_ffi_certificate_check_validity_window()` reports them without
+// looking at the signature
+#define SV2_FFI_ERR_CERT_WINDOW -12
+
+// `now` is before a certificate's `valid_from`, beyond the leeway
+#define SV2_FFI_ERR_CERT_NOT_YET_VALID -13
+
+// `now` is after a certificate's `not_valid_after`, beyond the leeway
+#define SV2_FFI_ERR_CERT_EXPIRED -14
 
 // A frame of an extension the crates do not know.  A device ignores a
 // frame like that, and a proxy forwards it when its channel_msg bit is
@@ -546,6 +564,28 @@ typedef struct Sv2FfiShareAccounting {
   // Accepted shares that found a block
   uint32_t blocks_found;
 } Sv2FfiShareAccounting;
+
+// The certificate a responder presented to
+// `sv2_ffi_noise_initiator_step2()`.  The validity window is given twice:
+// inside `certificate`, the form `sv2_ffi_certificate_verify()` takes, and
+// read out of it, so that a caller does not have to know the layout.
+typedef struct Sv2FfiCertificate {
+  // The certificate as the responder sent it
+  uint8_t certificate[SV2_FFI_CERTIFICATE_SIZE];
+  // Its version
+  uint16_t version;
+  // Start of its validity (unix seconds)
+  uint32_t valid_from;
+  // End of its validity (unix seconds)
+  uint32_t not_valid_after;
+  // The responder's static public key (x-only), which the signature
+  // covers; all zero for a certificate that was refused
+  uint8_t static_pk[32];
+  // The authority public key (x-only) the signature was verified with,
+  // the one the initiator was created with; all zero for a certificate
+  // that was refused
+  uint8_t authority_pk[32];
+} Sv2FfiCertificate;
 
 // SetupConnection (0x00)
 typedef struct Sv2FfiSetupConnection {
@@ -1631,14 +1671,25 @@ int32_t sv2_ffi_noise_responder_step1(struct Sv2FfiNoise *n,
                                       const uint8_t *act1,
                                       uint8_t *act2_out);
 
-// Initiator: consume act 2 (234 bytes).  `now` (unix seconds) is checked
-// against the certificate's validity.  `SV2_FFI_ERR_CERT` means the
-// responder could not be authenticated with the pinned authority key at
-// `now`.
+// Initiator: consume act 2 (234 bytes).  The responder's certificate is
+// verified with the pinned authority key at `now` (unix seconds), as
+// `sv2_ffi_certificate_verify()` does and with its codes: one of the
+// `SV2_FFI_ERR_CERT*` means the responder was not authenticated, and why.
+// On success the session is in transport mode, and `*certificate_out`
+// (when not NULL) is the certificate that was accepted, to log or to tell
+// when it runs out.  With one of the `SV2_FFI_ERR_CERT*` it is the
+// certificate that was refused, without the keys: with `SV2_FFI_ERR_CERT`
+// or `SV2_FFI_ERR_CERT_VERSION` nothing vouches for it, and with the other
+// three the authority signed the window it has.  Any other return leaves
+// it as it was.
 //
 // # Safety
-// `n` must be a live session and `act2` must point at 234 readable bytes.
-int32_t sv2_ffi_noise_initiator_step2(struct Sv2FfiNoise *n, const uint8_t *act2, uint32_t now);
+// `n` must be a live session, `act2` must point at 234 readable bytes and
+// `certificate_out` must be NULL or writable.
+int32_t sv2_ffi_noise_initiator_step2(struct Sv2FfiNoise *n,
+                                      const uint8_t *act2,
+                                      uint32_t now,
+                                      struct Sv2FfiCertificate *certificate_out);
 
 // Whether the handshake has completed and messages can be exchanged:
 // false before that, and after a failure that ended the session.
@@ -1769,12 +1820,15 @@ int32_t sv2_ffi_certificate_sign(const uint8_t *authority_sk,
                                  uint8_t *certificate_out);
 
 // Check a certificate the way an initiator does during the handshake: it
-// must be signed by `authority_pk` for `static_pk` (32 bytes each, x-only),
-// and `now` (unix seconds) must be inside its validity window, give or
-// take `SV2_FFI_CERTIFICATE_TIME_LEEWAY`; its version must be the
-// supported one.  Returns `SV2_FFI_OK`, `SV2_FFI_ERR_CERT` for a
-// certificate that fails any of it, or `SV2_FFI_ERR_INVALID` for a key
-// that is not an x-only public key.
+// must have the supported version and be signed by `authority_pk` for
+// `static_pk` (32 bytes each, x-only), and `now` (unix seconds) must be
+// inside its validity window, give or take
+// `SV2_FFI_CERTIFICATE_TIME_LEEWAY`.  The checks run in that order, and
+// the first one that fails is the one returned: `SV2_FFI_ERR_CERT_VERSION`,
+// `SV2_FFI_ERR_CERT`, then `SV2_FFI_ERR_CERT_WINDOW`,
+// `SV2_FFI_ERR_CERT_NOT_YET_VALID` or `SV2_FFI_ERR_CERT_EXPIRED`.  Returns
+// `SV2_FFI_OK` for a certificate that passes them all, or
+// `SV2_FFI_ERR_INVALID` for a key that is not an x-only public key.
 //
 // # Safety
 // `certificate` must point at `SV2_FFI_CERTIFICATE_SIZE` readable bytes,
@@ -1783,6 +1837,18 @@ int32_t sv2_ffi_certificate_verify(const uint8_t *certificate,
                                    const uint8_t *static_pk,
                                    const uint8_t *authority_pk,
                                    uint32_t now);
+
+// The time check of `sv2_ffi_certificate_verify()` alone: whether `now`
+// (unix seconds) is inside the certificate's validity window, give or
+// take `SV2_FFI_CERTIFICATE_TIME_LEEWAY`.  Returns `SV2_FFI_OK`,
+// `SV2_FFI_ERR_CERT_WINDOW`, `SV2_FFI_ERR_CERT_NOT_YET_VALID` or
+// `SV2_FFI_ERR_CERT_EXPIRED`.  It says nothing about who signed the
+// certificate: a server uses it on its own certificate, to tell when to
+// get the next one.
+//
+// # Safety
+// `certificate` must point at `SV2_FFI_CERTIFICATE_SIZE` readable bytes.
+int32_t sv2_ffi_certificate_check_validity_window(const uint8_t *certificate, uint32_t now);
 
 #ifdef __cplusplus
 }  // extern "C"
