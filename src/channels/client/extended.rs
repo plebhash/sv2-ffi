@@ -34,7 +34,8 @@ fn err(e: ExtendedChannelError) -> i32 {
         ExtendedChannelError::JobNtimeStartBelowChainTip => SV2_FFI_ERR_CH_NTIME_START,
         ExtendedChannelError::FailedToTryToStripBip141(_)
         | ExtendedChannelError::FailedToSerializeToB064K
-        | ExtendedChannelError::FailedToDeserializeCoinbaseOutputs => SV2_FFI_ERR_CH_COINBASE,
+        | ExtendedChannelError::FailedToDeserializeCoinbaseOutputs
+        | ExtendedChannelError::ScriptSigSizeTooLarge => SV2_FFI_ERR_CH_COINBASE,
         ExtendedChannelError::ChannelIdMismatch
         | ExtendedChannelError::RequestIdMismatch
         | ExtendedChannelError::ChainTipMismatch => SV2_FFI_ERR_CH_OTHER,

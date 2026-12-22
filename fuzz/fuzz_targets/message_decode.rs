@@ -7,20 +7,20 @@
 mod miner;
 
 use libfuzzer_sys::fuzz_target;
-use miner::{authority, frame, Miner};
+use miner::{frame, server, Miner};
 use sv2_ffi::*;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 3 {
         return;
     }
-    let (sk, pk) = authority();
-    let now = 1_700_000_000;
+    let keys = server();
+    let pk = &keys.authority_pk;
     let extension_type = u16::from_le_bytes([data[0], data[1]]);
     let msg_type = data[2];
     unsafe {
-        let server = sv2_ffi_noise_responder_new(pk.as_ptr(), sk.as_ptr(), 3600);
-        let mut miner = Miner::connect(server, pk, now);
+        let server = sv2_ffi_noise_responder_new(keys.static_sk.as_ptr(), keys.certificate.as_ptr());
+        let mut miner = Miner::connect(server, pk);
         let wire = miner.send(&frame(extension_type, msg_type, &data[3..])).unwrap();
         let mut m = core::mem::MaybeUninit::<Sv2FfiMessage>::zeroed();
         let mut consumed = 0u32;
@@ -43,11 +43,9 @@ unsafe fn reencode(server: *mut Sv2FfiNoise, miner: &mut Miner, m: &Sv2FfiMessag
     unsafe {
         let size = sv2_ffi_noise_encoded_size(m);
         assert_ne!(size, SV2_FFI_ERR_INTERNAL);
-        // A decoded record re-encodes, with two exceptions: a SetupConnection
-        // carrying a protocol the crates have no value for (decoded on
-        // purpose, so a role can answer it with SetupConnection.Error), and
-        // a nominal_hash_rate that is negative or not finite, which
-        // binary_sv2 decodes but does not serialize.
+        // A decoded record re-encodes, with one exception: a
+        // nominal_hash_rate that is negative or not finite, which binary_sv2
+        // decodes but does not serialize.
         if size < 0 {
             assert_eq!(size, SV2_FFI_ERR_INVALID);
             // SAFETY: the member read is the one msg_type names
@@ -59,7 +57,7 @@ unsafe fn reencode(server: *mut Sv2FfiNoise, miner: &mut Miner, m: &Sv2FfiMessag
             };
             match rate {
                 Some(rate) => assert!(!rate.is_finite() || rate.is_sign_negative(), "{rate} does not encode"),
-                None => assert_eq!(msg_type, SV2_FFI_MSG_SETUP_CONNECTION),
+                None => panic!("a decoded record of type {msg_type:#x} does not encode"),
             }
             return;
         }

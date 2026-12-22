@@ -54,7 +54,7 @@ unsafe fn new(
         .allocate_extended(o.min_extranonce_size as usize)
         .map_err(alloc_err)?;
     let rollable = a.inner.rollable_extranonce_size() as u16;
-    // the prefix goes back to the allocator with the error
+    // an error drops the prefix, which stays reserved like a freed channel's
     let inner = ExtendedChannel::new_for_pool(
         o.channel_id,
         user,
@@ -80,7 +80,13 @@ unsafe fn new(
 /// `sv2_ffi_extended_channel_target()` for OpenExtendedMiningChannel.Success.
 /// Returns NULL with `*status` set when the request is refused, including
 /// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8, which
-/// comes from the miner.  Free with `sv2_ffi_extended_channel_free()`.
+/// comes from the miner.  A request the channel refuses once its prefix is
+/// allocated (`SV2_FFI_ERR_CH_MAX_TARGET`, `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`)
+/// has used that prefix all the same: it stays reserved in the allocator
+/// like a freed channel's (stratum-mining/stratum#2577).  One the allocator
+/// refuses (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`)
+/// has not.
+/// Free with `sv2_ffi_extended_channel_free()`.
 ///
 /// # Safety
 /// `allocator` must be a live allocator, `o` must point at a record whose
@@ -107,13 +113,10 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_new(
     })
 }
 
-/// Free a channel.  Its extranonce prefix goes back to the allocator, which
-/// can hand it to a channel opened later, while the crate keeps the hashes
-/// of accepted shares per channel: a new channel with the same prefix, given
-/// the same job bytes under the same chain tip, would accept those shares
-/// again.  Keep a closed channel until the next SetNewPrevHash before
-/// freeing it.  (channels_sv2 10 keeps a dropped prefix reserved under one
-/// prev_hash itself: stratum-mining/stratum#2515, not released yet.)
+/// Free a channel.  Its extranonce prefix stays reserved in the allocator,
+/// and counts against its `max_channels`, until no share can be accepted
+/// any more on a `prev_hash` the channel worked on: see
+/// `sv2_ffi_extranonce_allocator_set_prev_hash()`.
 ///
 /// # Safety
 /// `ch` must be NULL or a pointer from `sv2_ffi_extended_channel_new()`,
@@ -276,7 +279,9 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_job_target(
 /// `prev_hash` (32 bytes as on the wire), `nbits`, `ntime_start`.  The
 /// active and past jobs go stale, and the other future jobs are dropped: a
 /// share on one of those is `SV2_FFI_ERR_SHARE_JOB_ID`, not
-/// `SV2_FFI_ERR_SHARE_STALE`.
+/// `SV2_FFI_ERR_SHARE_STALE`.  Report the tip to the allocator first
+/// (`sv2_ffi_extranonce_allocator_set_prev_hash()`), whose window is one
+/// for all its channels.
 ///
 /// # Safety
 /// `ch` must be a live channel and `prev_hash` must point at 32 readable

@@ -1,18 +1,21 @@
 //! The extranonce allocator: `channels_sv2::extranonce_manager`.
 //!
 //! An allocator hands every channel opened through it a prefix no other
-//! channel of the allocator has at the same time, and takes it back when
-//! the channel is freed.  Its layout is
-//! `local_prefix || index || rollable`, where `local_prefix` is the
-//! caller's (a server or thread tag), `index` is the allocator's and sized
-//! by `max_channels`, and `rollable` is the miner's.  A standard channel
+//! channel of the allocator has at the same time.  The prefix of a freed
+//! channel stays reserved while a share could still be accepted on a
+//! `prev_hash` that channel worked on, which the allocator learns through
+//! `sv2_ffi_extranonce_allocator_set_prev_hash()`.  Its layout is
+//! `local_prefix || index || random || rollable`, where `local_prefix` is
+//! the caller's (a server or thread tag), `index` is the allocator's and
+//! sized by `max_channels`, `random` is the allocator's and differs with
+//! every allocation, and `rollable` is the miner's.  A standard channel
 //! gets the whole extranonce as its prefix, with the rollable part zero.
 
 use channels_sv2::extranonce_manager::{ExtranonceAllocator, ExtranonceAllocatorError};
 
 use crate::channels::{SV2_FFI_ERR_CH_CAPACITY, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_OTHER};
-use crate::ffi::{guard, input, obj};
-use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID};
+use crate::ffi::{guard, input, obj, obj_mut, ret};
+use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_OK};
 
 /// One extranonce allocator.  Opaque to C.
 pub struct Sv2FfiExtranonceAllocator {
@@ -29,27 +32,48 @@ pub(crate) fn alloc_err(e: ExtranonceAllocatorError) -> i32 {
 
 /// Create an allocator for extranonces of `total_extranonce_len` bytes
 /// (at most 32) that start with the `local_prefix_len` bytes at
-/// `local_prefix` and have room for `max_channels` channels at once.
-/// Returns NULL when the prefix and the index do not fit, or
-/// `max_channels` is 0.  Free with `sv2_ffi_extranonce_allocator_free()`
-/// after every channel opened through it.
+/// `local_prefix` and have room for `max_channels` channels: the open ones
+/// and the freed ones whose prefix is still reserved (see
+/// `sv2_ffi_extranonce_allocator_set_prev_hash()`).  The index of each
+/// prefix, and the `random_len` bytes (0 for none) that follow it, derive
+/// from `seed` (16 bytes), so that a client cannot tell which prefix its
+/// next channel gets.  The crate has no entropy source of its own: the
+/// seed must come from a cryptographically secure random number generator
+/// and be drawn anew for every allocator, never stored or reused, which is
+/// also what keeps an allocator created after a restart from repeating the
+/// prefixes assigned before it.  The index is only as hard to guess as
+/// there are free ones: an allocator with few channels, or few free ones,
+/// cannot make it hard, whatever the seed.  The random bytes are what makes
+/// a prefix a client has searched before unlikely to come up again on an
+/// index: one time in 256^`random_len`, so with 0 prefixes differ by their
+/// index alone.  Returns NULL for a NULL `seed`, when the prefix, the index
+/// and the random bytes do not fit, or when `max_channels` is 0.  Free with
+/// `sv2_ffi_extranonce_allocator_free()` after every channel opened through
+/// it.
 ///
 /// # Safety
 /// `local_prefix` must point at `local_prefix_len` readable bytes, or be
-/// NULL when that is 0.
+/// NULL when that is 0, and `seed` must be NULL or point at 16 readable
+/// bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_new(
     local_prefix: *const u8,
     local_prefix_len: u32,
     total_extranonce_len: u8,
     max_channels: u32,
+    random_len: u8,
+    seed: *const u8,
 ) -> *mut Sv2FfiExtranonceAllocator {
     guard(core::ptr::null_mut(), || {
         // SAFETY: forwarded to the caller
-        let Ok(prefix) = (unsafe { input(local_prefix, local_prefix_len as usize) }) else {
+        let (Ok(prefix), Ok(seed)) = (unsafe { (input(local_prefix, local_prefix_len as usize), input(seed, 16)) })
+        else {
             return core::ptr::null_mut();
         };
-        match ExtranonceAllocator::new(prefix.to_vec(), total_extranonce_len, max_channels) {
+        let Ok(seed) = <[u8; 16]>::try_from(seed) else {
+            return core::ptr::null_mut();
+        };
+        match ExtranonceAllocator::new(prefix.to_vec(), total_extranonce_len, max_channels, random_len, seed) {
             Ok(inner) => Box::into_raw(Box::new(Sv2FfiExtranonceAllocator { inner })),
             Err(_) => core::ptr::null_mut(),
         }
@@ -84,3 +108,48 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_rollable_size(a: *const Sv
         }
     })
 }
+
+/// Tell the allocator the `prev_hash` (32 bytes as on the wire) its
+/// channels work on from now on.  Call it with every `prev_hash` the
+/// channels are put on, the first one included, before any of them accepts
+/// a share on it; a repeated one changes nothing.  The prefix of a freed
+/// channel is handed out again only once the allocator no longer tracks any
+/// `prev_hash` it was tracking when the channel was freed, and it tracks the
+/// current one and the 3 left before it.  A prefix dropped before the first
+/// call counts as dropped under the first `prev_hash`.  Returning to a
+/// tracked `prev_hash` does not make room for another one, so the prefixes
+/// dropped under two that keep replacing each other stay reserved.  Until
+/// it is released a prefix counts against `max_channels`: an allocator that
+/// is never told a new `prev_hash` runs out, and opening a channel fails
+/// with `SV2_FFI_ERR_CH_CAPACITY`.
+///
+/// There is one window for all the channels of the allocator, whichever
+/// channel a `prev_hash` is reported for.  A `prev_hash` is forgotten once
+/// more than 3 other ones were reported since it was last the one reported,
+/// even if a channel still works on it.  From then on no channel of the
+/// allocator may accept a share on it, neither one that returns to it nor
+/// one that is put on it for the first time: a prefix dropped under it may
+/// have been handed out again.  Nothing here checks that; it is the
+/// caller's to keep.
+///
+/// # Safety
+/// `a` must be a live allocator and `prev_hash` must point at 32 readable
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_set_prev_hash(
+    a: *mut Sv2FfiExtranonceAllocator,
+    prev_hash: *const u8,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (a, h) = unsafe { (obj_mut(a)?, input(prev_hash, 32)?) };
+            let h: [u8; 32] = h.try_into().map_err(|_| SV2_FFI_ERR_INVALID)?;
+            a.inner.set_prev_hash(h.into());
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+// the doc of sv2_ffi_extranonce_allocator_set_prev_hash() states the number
+const _: () = assert!(channels_sv2::PAST_PREV_HASHES == 3);

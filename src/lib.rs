@@ -16,7 +16,8 @@
 //!   Which message a frame holds is decided by `parsers_sv2`, SRI's own
 //!   dispatcher, and the message type and channel_msg bit a record goes
 //!   out with by the subprotocol crates.
-//! - `keys`: the authority key and its base58 text form.
+//! - `keys`: the authority key and its base58 text form, and the
+//!   certificate the authority issues for a responder's static key.
 //! - `channels`: server-side and client-side mining channels through
 //!   `channels_sv2`: an extranonce allocator, extended and standard channels
 //!   that keep jobs, validate shares and maintain share accounting, and the
@@ -87,10 +88,13 @@ pub const SV2_FFI_ERR_CRYPTO: i32 = -4;
 /// order, a message before the handshake completed, or a session a failure
 /// ended
 pub const SV2_FFI_ERR_STATE: i32 = -5;
-/// The responder's certificate is not signed by the pinned authority key,
-/// or `now` is outside its validity
+/// A certificate does not verify: it has another version, it is not signed
+/// by the authority key for the static key it is presented with, or `now`
+/// is outside its validity
 pub const SV2_FFI_ERR_CERT: i32 = -7;
-/// A well-formed frame of a message or extension this API has no record for
+/// A well-formed frame of a message this API has no record for, in the core
+/// protocol or in an extension the crates know; one of an extension they do
+/// not know is `SV2_FFI_ERR_UNKNOWN_EXTENSION`
 pub const SV2_FFI_ERR_UNSUPPORTED: i32 = -9;
 /// A bug: the call panicked inside the library or the crates under it.  The
 /// object it was made on may be half updated and must be freed, not used
@@ -98,6 +102,10 @@ pub const SV2_FFI_ERR_UNSUPPORTED: i32 = -9;
 /// return a pointer return NULL instead, and those that return nothing
 /// return.
 pub const SV2_FFI_ERR_INTERNAL: i32 = -10;
+/// A frame of an extension the crates do not know.  A device ignores a
+/// frame like that, and a proxy forwards it when its channel_msg bit is
+/// set; this API hands out neither the extension type nor the frame
+pub const SV2_FFI_ERR_UNKNOWN_EXTENSION: i32 = -15;
 
 /// Handshake act 1 (initiator to responder): ElligatorSwift ephemeral key
 pub const SV2_FFI_ACT1_SIZE: usize = 64;
@@ -105,9 +113,17 @@ pub const SV2_FFI_ACT1_SIZE: usize = 64;
 pub const SV2_FFI_ACT2_SIZE: usize = 234;
 /// Size of the base58 text form of an authority public key, NUL included
 pub const SV2_FFI_AUTHORITY_BASE58_MAX: usize = 64;
+/// Size of a certificate: its version and validity window, and the
+/// authority's signature over them and the responder's static public key
+pub const SV2_FFI_CERTIFICATE_SIZE: usize = 74;
+/// Seconds a clock may be off either side of a certificate's validity
+/// window before the certificate is refused
+pub const SV2_FFI_CERTIFICATE_TIME_LEEWAY: u32 = 10;
 
 // cbindgen only sees literals, so tie each one to the crate it comes from.
 const _: () = {
     assert!(SV2_FFI_ACT1_SIZE == noise_sv2::ELLSWIFT_ENCODING_SIZE);
     assert!(SV2_FFI_ACT2_SIZE == noise_sv2::INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE);
+    assert!(SV2_FFI_CERTIFICATE_SIZE == noise_sv2::SIGNATURE_NOISE_MESSAGE_SIZE);
+    assert!(SV2_FFI_CERTIFICATE_TIME_LEEWAY == noise_sv2::CERTIFICATE_TIME_LEEWAY);
 };

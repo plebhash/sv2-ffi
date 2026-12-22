@@ -83,11 +83,14 @@
 // ended
 #define SV2_FFI_ERR_STATE -5
 
-// The responder's certificate is not signed by the pinned authority key,
-// or `now` is outside its validity
+// A certificate does not verify: it has another version, it is not signed
+// by the authority key for the static key it is presented with, or `now`
+// is outside its validity
 #define SV2_FFI_ERR_CERT -7
 
-// A well-formed frame of a message or extension this API has no record for
+// A well-formed frame of a message this API has no record for, in the core
+// protocol or in an extension the crates know; one of an extension they do
+// not know is `SV2_FFI_ERR_UNKNOWN_EXTENSION`
 #define SV2_FFI_ERR_UNSUPPORTED -9
 
 // A bug: the call panicked inside the library or the crates under it.  The
@@ -97,6 +100,11 @@
 // return.
 #define SV2_FFI_ERR_INTERNAL -10
 
+// A frame of an extension the crates do not know.  A device ignores a
+// frame like that, and a proxy forwards it when its channel_msg bit is
+// set; this API hands out neither the extension type nor the frame
+#define SV2_FFI_ERR_UNKNOWN_EXTENSION -15
+
 // Handshake act 1 (initiator to responder): ElligatorSwift ephemeral key
 #define SV2_FFI_ACT1_SIZE 64
 
@@ -105,6 +113,14 @@
 
 // Size of the base58 text form of an authority public key, NUL included
 #define SV2_FFI_AUTHORITY_BASE58_MAX 64
+
+// Size of a certificate: its version and validity window, and the
+// authority's signature over them and the responder's static public key
+#define SV2_FFI_CERTIFICATE_SIZE 74
+
+// Seconds a clock may be off either side of a certificate's validity
+// window before the certificate is refused
+#define SV2_FFI_CERTIFICATE_TIME_LEEWAY 10
 
 // A share that passes
 #define SV2_FFI_SHARE_VALID 1
@@ -533,6 +549,9 @@ typedef struct Sv2FfiShareAccounting {
 
 // SetupConnection (0x00)
 typedef struct Sv2FfiSetupConnection {
+  // The subprotocol asked for.  Any value is encoded and decoded as it
+  // is, one the crates have no name for included: nothing here refuses
+  // it, and answering it with SetupConnection.Error is the receiver's
   uint8_t protocol;
   uint16_t min_version;
   uint16_t max_version;
@@ -1196,18 +1215,35 @@ int32_t sv2_ffi_client_standard_channel_share_accounting(const struct Sv2FfiClie
 
 // Create an allocator for extranonces of `total_extranonce_len` bytes
 // (at most 32) that start with the `local_prefix_len` bytes at
-// `local_prefix` and have room for `max_channels` channels at once.
-// Returns NULL when the prefix and the index do not fit, or
-// `max_channels` is 0.  Free with `sv2_ffi_extranonce_allocator_free()`
-// after every channel opened through it.
+// `local_prefix` and have room for `max_channels` channels: the open ones
+// and the freed ones whose prefix is still reserved (see
+// `sv2_ffi_extranonce_allocator_set_prev_hash()`).  The index of each
+// prefix, and the `random_len` bytes (0 for none) that follow it, derive
+// from `seed` (16 bytes), so that a client cannot tell which prefix its
+// next channel gets.  The crate has no entropy source of its own: the
+// seed must come from a cryptographically secure random number generator
+// and be drawn anew for every allocator, never stored or reused, which is
+// also what keeps an allocator created after a restart from repeating the
+// prefixes assigned before it.  The index is only as hard to guess as
+// there are free ones: an allocator with few channels, or few free ones,
+// cannot make it hard, whatever the seed.  The random bytes are what makes
+// a prefix a client has searched before unlikely to come up again on an
+// index: one time in 256^`random_len`, so with 0 prefixes differ by their
+// index alone.  Returns NULL for a NULL `seed`, when the prefix, the index
+// and the random bytes do not fit, or when `max_channels` is 0.  Free with
+// `sv2_ffi_extranonce_allocator_free()` after every channel opened through
+// it.
 //
 // # Safety
 // `local_prefix` must point at `local_prefix_len` readable bytes, or be
-// NULL when that is 0.
+// NULL when that is 0, and `seed` must be NULL or point at 16 readable
+// bytes.
 struct Sv2FfiExtranonceAllocator *sv2_ffi_extranonce_allocator_new(const uint8_t *local_prefix,
                                                                    uint32_t local_prefix_len,
                                                                    uint8_t total_extranonce_len,
-                                                                   uint32_t max_channels);
+                                                                   uint32_t max_channels,
+                                                                   uint8_t random_len,
+                                                                   const uint8_t *seed);
 
 // # Safety
 // `a` must be NULL or a pointer from `sv2_ffi_extranonce_allocator_new()`,
@@ -1221,6 +1257,35 @@ void sv2_ffi_extranonce_allocator_free(struct Sv2FfiExtranonceAllocator *a);
 // `a` must be a live allocator.
 int32_t sv2_ffi_extranonce_allocator_rollable_size(const struct Sv2FfiExtranonceAllocator *a);
 
+// Tell the allocator the `prev_hash` (32 bytes as on the wire) its
+// channels work on from now on.  Call it with every `prev_hash` the
+// channels are put on, the first one included, before any of them accepts
+// a share on it; a repeated one changes nothing.  The prefix of a freed
+// channel is handed out again only once the allocator no longer tracks any
+// `prev_hash` it was tracking when the channel was freed, and it tracks the
+// current one and the 3 left before it.  A prefix dropped before the first
+// call counts as dropped under the first `prev_hash`.  Returning to a
+// tracked `prev_hash` does not make room for another one, so the prefixes
+// dropped under two that keep replacing each other stay reserved.  Until
+// it is released a prefix counts against `max_channels`: an allocator that
+// is never told a new `prev_hash` runs out, and opening a channel fails
+// with `SV2_FFI_ERR_CH_CAPACITY`.
+//
+// There is one window for all the channels of the allocator, whichever
+// channel a `prev_hash` is reported for.  A `prev_hash` is forgotten once
+// more than 3 other ones were reported since it was last the one reported,
+// even if a channel still works on it.  From then on no channel of the
+// allocator may accept a share on it, neither one that returns to it nor
+// one that is put on it for the first time: a prefix dropped under it may
+// have been handed out again.  Nothing here checks that; it is the
+// caller's to keep.
+//
+// # Safety
+// `a` must be a live allocator and `prev_hash` must point at 32 readable
+// bytes.
+int32_t sv2_ffi_extranonce_allocator_set_prev_hash(struct Sv2FfiExtranonceAllocator *a,
+                                                   const uint8_t *prev_hash);
+
 // Open an extended channel with a prefix from `allocator`; the miner rolls
 // the allocator's rollable bytes (`sv2_ffi_extranonce_allocator_rollable_size()`).
 // Version rolling is allowed unless `no_version_rolling` is set.  The
@@ -1229,7 +1294,13 @@ int32_t sv2_ffi_extranonce_allocator_rollable_size(const struct Sv2FfiExtranonce
 // `sv2_ffi_extended_channel_target()` for OpenExtendedMiningChannel.Success.
 // Returns NULL with `*status` set when the request is refused, including
 // `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8, which
-// comes from the miner.  Free with `sv2_ffi_extended_channel_free()`.
+// comes from the miner.  A request the channel refuses once its prefix is
+// allocated (`SV2_FFI_ERR_CH_MAX_TARGET`, `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`)
+// has used that prefix all the same: it stays reserved in the allocator
+// like a freed channel's (stratum-mining/stratum#2577).  One the allocator
+// refuses (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`)
+// has not.
+// Free with `sv2_ffi_extended_channel_free()`.
 //
 // # Safety
 // `allocator` must be a live allocator, `o` must point at a record whose
@@ -1239,13 +1310,10 @@ struct Sv2FfiExtendedChannel *sv2_ffi_extended_channel_new(struct Sv2FfiExtranon
                                                            const struct Sv2FfiChannelOpen *o,
                                                            int32_t *status);
 
-// Free a channel.  Its extranonce prefix goes back to the allocator, which
-// can hand it to a channel opened later, while the crate keeps the hashes
-// of accepted shares per channel: a new channel with the same prefix, given
-// the same job bytes under the same chain tip, would accept those shares
-// again.  Keep a closed channel until the next SetNewPrevHash before
-// freeing it.  (channels_sv2 10 keeps a dropped prefix reserved under one
-// prev_hash itself: stratum-mining/stratum#2515, not released yet.)
+// Free a channel.  Its extranonce prefix stays reserved in the allocator,
+// and counts against its `max_channels`, until no share can be accepted
+// any more on a `prev_hash` the channel worked on: see
+// `sv2_ffi_extranonce_allocator_set_prev_hash()`.
 //
 // # Safety
 // `ch` must be NULL or a pointer from `sv2_ffi_extended_channel_new()`,
@@ -1328,7 +1396,9 @@ int32_t sv2_ffi_extended_channel_job_target(const struct Sv2FfiExtendedChannel *
 // `prev_hash` (32 bytes as on the wire), `nbits`, `ntime_start`.  The
 // active and past jobs go stale, and the other future jobs are dropped: a
 // share on one of those is `SV2_FFI_ERR_SHARE_JOB_ID`, not
-// `SV2_FFI_ERR_SHARE_STALE`.
+// `SV2_FFI_ERR_SHARE_STALE`.  Report the tip to the allocator first
+// (`sv2_ffi_extranonce_allocator_set_prev_hash()`), whose window is one
+// for all its channels.
 //
 // # Safety
 // `ch` must be a live channel and `prev_hash` must point at 32 readable
@@ -1387,8 +1457,10 @@ int32_t sv2_ffi_extended_channel_share_accounting(const struct Sv2FfiExtendedCha
 // crate's, as for `sv2_ffi_extended_channel_new()`: read it with
 // `sv2_ffi_standard_channel_target()` for OpenStandardMiningChannel.Success.
 // Returns NULL with `*status` set when the request is refused, including
-// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8.  Free
-// with `sv2_ffi_standard_channel_free()`.
+// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8.  A
+// request the channel refuses once its prefix is allocated has used that
+// prefix all the same, as for `sv2_ffi_extended_channel_new()`.  Free with
+// `sv2_ffi_standard_channel_free()`.
 //
 // # Safety
 // `allocator` must be a live allocator, `o` must point at a record whose
@@ -1398,8 +1470,8 @@ struct Sv2FfiStandardChannel *sv2_ffi_standard_channel_new(struct Sv2FfiExtranon
                                                            const struct Sv2FfiChannelOpen *o,
                                                            int32_t *status);
 
-// Free a channel; keep a closed one until the next SetNewPrevHash, as
-// for `sv2_ffi_extended_channel_free()`.
+// Free a channel; its extranonce prefix stays reserved as for
+// `sv2_ffi_extended_channel_free()`.
 //
 // # Safety
 // `ch` must be NULL or a pointer from `sv2_ffi_standard_channel_new()`,
@@ -1492,17 +1564,38 @@ int32_t sv2_ffi_standard_channel_validate_share(struct Sv2FfiStandardChannel *ch
 int32_t sv2_ffi_standard_channel_share_accounting(const struct Sv2FfiStandardChannel *ch,
                                                   struct Sv2FfiShareAccounting *out);
 
-// Create a responder from the authority key pair (x-only public key and
-// secret key, 32 bytes each).  Each handshake signs a certificate valid
-// from its `now` for `cert_validity_secs`, which noise_sv2 checks with a
-// few seconds of leeway either side; 0 leaves only that leeway.  Returns
-// NULL when the keys do not match.  Free with `sv2_ffi_noise_free()`.
+// Create a responder that presents the static key `static_sk` (32 bytes)
+// and `certificate` (`SV2_FFI_CERTIFICATE_SIZE` bytes, from
+// `sv2_ffi_certificate_sign()`).  The certificate is not checked here: an
+// initiator refuses one that does not verify, and
+// `sv2_ffi_certificate_verify()` tells ahead of any handshake.  The
+// certificate is sent as it is, so its validity window is the one its
+// issuer chose: build responders from a new certificate before this one
+// runs out, since a session never renews one.  Returns NULL for a NULL
+// argument or a `static_sk` that is not a valid secret key.  Free with
+// `sv2_ffi_noise_free()`.
 //
 // # Safety
-// `authority_pk` and `authority_sk` must each point at 32 readable bytes.
-struct Sv2FfiNoise *sv2_ffi_noise_responder_new(const uint8_t *authority_pk,
-                                                const uint8_t *authority_sk,
-                                                uint32_t cert_validity_secs);
+// `static_sk` must point at 32 readable bytes and `certificate` at
+// `SV2_FFI_CERTIFICATE_SIZE` readable bytes.
+struct Sv2FfiNoise *sv2_ffi_noise_responder_new(const uint8_t *static_sk,
+                                                const uint8_t *certificate);
+
+// Create a responder that makes its own static key and signs its
+// certificate here, with the authority secret key (32 bytes), valid from
+// `now` (unix seconds) for `cert_validity_secs`.  For development and
+// testing: a server that calls this holds the secret key of the authority
+// every miner pins, which cannot be revoked, and its static key cannot be
+// certified ahead of time.  A server outside those holds a static key and
+// a certificate issued elsewhere: `sv2_ffi_noise_responder_new()`.
+// Returns NULL for a NULL `authority_sk` or one that is not a valid secret
+// key.  Free with `sv2_ffi_noise_free()`.
+//
+// # Safety
+// `authority_sk` must point at 32 readable bytes.
+struct Sv2FfiNoise *sv2_ffi_noise_responder_new_with_authority(const uint8_t *authority_sk,
+                                                               uint32_t cert_validity_secs,
+                                                               uint32_t now);
 
 // Create an initiator that accepts only a responder whose certificate is
 // signed by `authority_pk` (32 bytes, x-only).  Returns NULL for NULL or
@@ -1528,15 +1621,14 @@ void sv2_ffi_noise_free(struct Sv2FfiNoise *n);
 int32_t sv2_ffi_noise_initiator_step0(struct Sv2FfiNoise *n, uint8_t *out);
 
 // Responder: consume act 1 (64 bytes) and write act 2 (234 bytes) to
-// send.  The certificate inside is valid from `now` (unix seconds).  On
-// success the session is in transport mode.
+// send, the session's certificate inside.  On success the session is in
+// transport mode.
 //
 // # Safety
 // `n` must be a live session, `act1` must point at 64 readable bytes and
 // `act2_out` at 234 writable bytes.
 int32_t sv2_ffi_noise_responder_step1(struct Sv2FfiNoise *n,
                                       const uint8_t *act1,
-                                      uint32_t now,
                                       uint8_t *act2_out);
 
 // Initiator: consume act 2 (234 bytes).  `now` (unix seconds) is checked
@@ -1593,13 +1685,18 @@ int32_t sv2_ffi_noise_encode(struct Sv2FfiNoise *n,
 //   or its `sv2_ffi_noise_free()`.
 // - `SV2_FFI_NEED_MORE`: all `in_len` bytes were used (the decoder keeps
 //   them) and the caller should wait for more.
-// - `SV2_FFI_ERR_UNSUPPORTED`, `SV2_FFI_ERR_INVALID` or
-//   `SV2_FFI_ERR_TRUNCATED` with `sv2_ffi_noise_is_transport()` still
-//   true: a whole frame arrived, its last byte within the `*consumed` used,
-//   but holds no message this API returns: one it has no record for (an
-//   unknown type, an extension's messages, job declaration, template
-//   distribution), which the caller may ignore, or one that does not
-//   decode.  The session goes on with the next frame.
+// - `SV2_FFI_ERR_UNSUPPORTED`, `SV2_FFI_ERR_UNKNOWN_EXTENSION`,
+//   `SV2_FFI_ERR_INVALID` or `SV2_FFI_ERR_TRUNCATED` with
+//   `sv2_ffi_noise_is_transport()` still true: a whole frame arrived, its
+//   last byte within the `*consumed` used, but holds no message this API
+//   returns.  `SV2_FFI_ERR_UNSUPPORTED` is one it has no record for (an
+//   unknown type, the messages of an extension the crates know, job
+//   declaration, template distribution), which the caller may ignore.
+//   `SV2_FFI_ERR_UNKNOWN_EXTENSION` is a frame of an extension the crates
+//   do not know, which a device ignores and a proxy forwards when its
+//   channel_msg bit is set.  The others are a frame that does not decode:
+//   a channel_msg bit that is not the one of the message type is
+//   `SV2_FFI_ERR_INVALID`.  The session goes on with the next frame.
 // - `SV2_FFI_ERR_INVALID` for a NULL `n` or `out`, or a NULL `input_buf`
 //   with `in_len` above 0, and `SV2_FFI_ERR_STATE` before the handshake is
 //   done: nothing was used (`*consumed` is 0) and the session is as it was.
@@ -1626,13 +1723,15 @@ int32_t sv2_ffi_noise_try_decode(struct Sv2FfiNoise *n,
                                  struct Sv2FfiMessage *out);
 
 // Generate a new authority key: a 32 byte secret key and its 32 byte
-// x-only public key, which is what miners pin.
+// x-only public key, which is what miners pin.  A responder's static key
+// is generated the same way.
 //
 // # Safety
 // `sk_out` and `pk_out` must each point at 32 writable bytes.
 int32_t sv2_ffi_authority_keypair_generate(uint8_t *sk_out, uint8_t *pk_out);
 
-// Check an authority secret key and derive its x-only public key.
+// Check an authority secret key, or a responder's static one, and derive
+// its x-only public key.
 //
 // # Safety
 // `sk` must point at 32 readable bytes and `pk_out` at 32 writable bytes.
@@ -1651,6 +1750,39 @@ int32_t sv2_ffi_authority_pubkey_to_base58(const uint8_t *pk, char *out, size_t 
 // `text` must be a NUL terminated string and `pk_out` must point at 32
 // writable bytes.
 int32_t sv2_ffi_authority_pubkey_from_base58(const char *text, uint8_t *pk_out);
+
+// Issue the certificate of a responder: sign, with the authority secret
+// key, that the static public key `static_pk` (32 bytes, x-only) is the
+// authority's from `valid_from` until `not_valid_after` (unix seconds),
+// and write the `SV2_FFI_CERTIFICATE_SIZE` bytes
+// `sv2_ffi_noise_responder_new()` takes.  Only the holder of the authority
+// secret key runs this; a server needs the result and its static key.
+// `SV2_FFI_ERR_INVALID` for a key that is not one.
+//
+// # Safety
+// `authority_sk` and `static_pk` must each point at 32 readable bytes and
+// `certificate_out` at `SV2_FFI_CERTIFICATE_SIZE` writable bytes.
+int32_t sv2_ffi_certificate_sign(const uint8_t *authority_sk,
+                                 const uint8_t *static_pk,
+                                 uint32_t valid_from,
+                                 uint32_t not_valid_after,
+                                 uint8_t *certificate_out);
+
+// Check a certificate the way an initiator does during the handshake: it
+// must be signed by `authority_pk` for `static_pk` (32 bytes each, x-only),
+// and `now` (unix seconds) must be inside its validity window, give or
+// take `SV2_FFI_CERTIFICATE_TIME_LEEWAY`; its version must be the
+// supported one.  Returns `SV2_FFI_OK`, `SV2_FFI_ERR_CERT` for a
+// certificate that fails any of it, or `SV2_FFI_ERR_INVALID` for a key
+// that is not an x-only public key.
+//
+// # Safety
+// `certificate` must point at `SV2_FFI_CERTIFICATE_SIZE` readable bytes,
+// `static_pk` and `authority_pk` at 32 readable bytes each.
+int32_t sv2_ffi_certificate_verify(const uint8_t *certificate,
+                                   const uint8_t *static_pk,
+                                   const uint8_t *authority_pk,
+                                   uint32_t now);
 
 #ifdef __cplusplus
 }  // extern "C"

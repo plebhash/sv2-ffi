@@ -49,7 +49,7 @@ unsafe fn new(
     // SAFETY: forwarded to the caller
     let (user, max_target) = unsafe { (user_identity(&o.user_identity)?, le_target(o.max_target)?) };
     let prefix = a.inner.allocate_standard().map_err(alloc_err)?;
-    // the prefix goes back to the allocator with the error
+    // an error drops the prefix, which stays reserved like a freed channel's
     let inner = StandardChannel::new_for_pool(
         o.channel_id,
         user,
@@ -70,8 +70,10 @@ unsafe fn new(
 /// crate's, as for `sv2_ffi_extended_channel_new()`: read it with
 /// `sv2_ffi_standard_channel_target()` for OpenStandardMiningChannel.Success.
 /// Returns NULL with `*status` set when the request is refused, including
-/// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8.  Free
-/// with `sv2_ffi_standard_channel_free()`.
+/// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8.  A
+/// request the channel refuses once its prefix is allocated has used that
+/// prefix all the same, as for `sv2_ffi_extended_channel_new()`.  Free with
+/// `sv2_ffi_standard_channel_free()`.
 ///
 /// # Safety
 /// `allocator` must be a live allocator, `o` must point at a record whose
@@ -98,8 +100,8 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_new(
     })
 }
 
-/// Free a channel; keep a closed one until the next SetNewPrevHash, as
-/// for `sv2_ffi_extended_channel_free()`.
+/// Free a channel; its extranonce prefix stays reserved as for
+/// `sv2_ffi_extended_channel_free()`.
 ///
 /// # Safety
 /// `ch` must be NULL or a pointer from `sv2_ffi_standard_channel_new()`,

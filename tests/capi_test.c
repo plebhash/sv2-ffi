@@ -49,6 +49,9 @@ static int str_eq(Sv2FfiBytes b, const char *s) {
 }
 
 static uint8_t authority_sk[32], authority_pk[32];
+// An allocator's seed.  A server draws one from a CSPRNG for every
+// allocator; the tests use a fixed one.
+static const uint8_t seed[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
 
 static void test_keys(void) {
 	uint8_t pk[32], other_sk[32], other_pk[32];
@@ -72,18 +75,67 @@ static void test_keys(void) {
 	CHECK_EQ(sv2_ffi_authority_pubkey(NULL, pk), SV2_FFI_ERR_INVALID);
 }
 
+// A certificate verifies for the static key it was issued for, under the
+// authority that signed it, inside its window.
+static void test_certificate(void) {
+	uint8_t static_sk[32], static_pk[32], other_sk[32], other_pk[32], cert[SV2_FFI_CERTIFICATE_SIZE], zero[32] = {0};
+	uint8_t not_a_key[32];
+	uint32_t from = 1700000000, until = from + 3600, leeway = SV2_FFI_CERTIFICATE_TIME_LEEWAY;
+
+	CHECK_EQ(sv2_ffi_authority_keypair_generate(static_sk, static_pk), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_authority_keypair_generate(other_sk, other_pk), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, static_pk, from, until, cert), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from - leeway), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, until + leeway), SV2_FFI_OK);
+	// outside its window
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from - leeway - 1), SV2_FFI_ERR_CERT);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, until + leeway + 1), SV2_FFI_ERR_CERT);
+	// for another static key, or by another authority
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, other_pk, authority_pk, from), SV2_FFI_ERR_CERT);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, other_pk, from), SV2_FFI_ERR_CERT);
+	// changed after it was signed
+	cert[2] ^= 1;
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_ERR_CERT);
+	cert[2] ^= 1;
+	// another version than the supported one
+	cert[0] ^= 1;
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_ERR_CERT);
+	// a window that ends before it starts is signed as asked, and holds no time
+	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, static_pk, until, from, cert), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, authority_pk, from), SV2_FFI_ERR_CERT);
+
+	CHECK_EQ(sv2_ffi_certificate_sign(zero, static_pk, from, until, cert), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_certificate_sign(NULL, static_pk, from, until, cert), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, NULL, from, until, cert), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, static_pk, from, until, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_certificate_verify(NULL, static_pk, authority_pk, from), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, NULL, authority_pk, from), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, NULL, from), SV2_FFI_ERR_INVALID);
+	// 32 bytes that are no x-only public key
+	memset(not_a_key, 0xff, sizeof(not_a_key));
+	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, not_a_key, from, until, cert), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, not_a_key, authority_pk, from), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_certificate_verify(cert, static_pk, not_a_key, from), SV2_FFI_ERR_INVALID);
+}
+
 // A responder and an initiator through the three acts: the certificate is
-// signed at `signed_at` and checked at `checked_at`.
+// valid from `signed_at` for `validity` seconds and checked at `checked_at`.
 static int handshake_at(struct Sv2FfiNoise **server, struct Sv2FfiNoise **miner, const uint8_t *pinned,
                         uint32_t validity, uint32_t signed_at, uint32_t checked_at) {
-	uint8_t act1[SV2_FFI_ACT1_SIZE], act2[SV2_FFI_ACT2_SIZE];
+	uint8_t act1[SV2_FFI_ACT1_SIZE], act2[SV2_FFI_ACT2_SIZE], static_sk[32], static_pk[32];
+	uint8_t cert[SV2_FFI_CERTIFICATE_SIZE];
 	int r;
 
-	*server = sv2_ffi_noise_responder_new(authority_pk, authority_sk, validity);
+	*server = *miner = NULL;
+	if ((r = sv2_ffi_authority_keypair_generate(static_sk, static_pk)) != SV2_FFI_OK) return r;
+	if ((r = sv2_ffi_certificate_sign(authority_sk, static_pk, signed_at, signed_at + validity, cert)) != SV2_FFI_OK)
+		return r;
+	*server = sv2_ffi_noise_responder_new(static_sk, cert);
 	*miner = sv2_ffi_noise_initiator_new(pinned);
 	if (!*server || !*miner) return SV2_FFI_ERR_INVALID;
 	if ((r = sv2_ffi_noise_initiator_step0(*miner, act1)) != SV2_FFI_OK) return r;
-	if ((r = sv2_ffi_noise_responder_step1(*server, act1, signed_at, act2)) != SV2_FFI_OK) return r;
+	if ((r = sv2_ffi_noise_responder_step1(*server, act1, act2)) != SV2_FFI_OK) return r;
 	return sv2_ffi_noise_initiator_step2(*miner, act2, checked_at);
 }
 
@@ -95,6 +147,7 @@ static int handshake(struct Sv2FfiNoise **server, struct Sv2FfiNoise **miner, co
 static void test_handshake(void) {
 	struct Sv2FfiNoise *server, *miner;
 	uint8_t other_sk[32], other_pk[32], act1[SV2_FFI_ACT1_SIZE], act2[SV2_FFI_ACT2_SIZE], wire[256];
+	uint8_t static_sk[32], static_pk[32], zero[32] = {0}, cert[SV2_FFI_CERTIFICATE_SIZE];
 	uint32_t now = (uint32_t)time(NULL), consumed = 99;
 	Sv2FfiMessage m;
 
@@ -114,20 +167,48 @@ static void test_handshake(void) {
 	CHECK_EQ(handshake_at(&server, &miner, authority_pk, 60, now, now + 3600), SV2_FFI_ERR_CERT);
 	sv2_ffi_noise_free(server);
 	sv2_ffi_noise_free(miner);
-	// a zero validity is the crate's: only its leeway around `now`
-	CHECK_EQ(handshake_at(&server, &miner, authority_pk, 0, now, now), SV2_FFI_OK);
+	// a window of one second still has the crate's leeway around it
+	CHECK_EQ(handshake_at(&server, &miner, authority_pk, 0, now, now + SV2_FFI_CERTIFICATE_TIME_LEEWAY), SV2_FFI_OK);
 	sv2_ffi_noise_free(server);
 	sv2_ffi_noise_free(miner);
 
-	// no pinned key, a key pair that does not match, a missing key: no session
+	// no pinned key, a static key that is not one, a missing key or
+	// certificate: no session
+	CHECK_EQ(sv2_ffi_authority_keypair_generate(static_sk, static_pk), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_certificate_sign(authority_sk, static_pk, now, now + 3600, cert), SV2_FFI_OK);
 	CHECK(sv2_ffi_noise_initiator_new(NULL) == NULL);
-	CHECK(sv2_ffi_noise_responder_new(other_pk, authority_sk, 3600) == NULL);
-	CHECK(sv2_ffi_noise_responder_new(NULL, authority_sk, 3600) == NULL);
+	CHECK(sv2_ffi_noise_responder_new(zero, cert) == NULL);
+	CHECK(sv2_ffi_noise_responder_new(NULL, cert) == NULL);
+	CHECK(sv2_ffi_noise_responder_new(static_sk, NULL) == NULL);
 	sv2_ffi_noise_free(NULL);
 	CHECK(!sv2_ffi_noise_is_transport(NULL));
 
+	// a certificate issued for another static key is the initiator's to
+	// refuse
+	server = sv2_ffi_noise_responder_new(other_sk, cert);
+	miner = sv2_ffi_noise_initiator_new(authority_pk);
+	CHECK(server != NULL && miner != NULL);
+	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now), SV2_FFI_ERR_CERT);
+	sv2_ffi_noise_free(server);
+	sv2_ffi_noise_free(miner);
+
+	// a responder that signs its own certificate, for development
+	server = sv2_ffi_noise_responder_new_with_authority(authority_sk, 3600, now);
+	miner = sv2_ffi_noise_initiator_new(authority_pk);
+	CHECK(server != NULL && miner != NULL);
+	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now + 3600), SV2_FFI_OK);
+	CHECK(sv2_ffi_noise_is_transport(server) && sv2_ffi_noise_is_transport(miner));
+	sv2_ffi_noise_free(server);
+	sv2_ffi_noise_free(miner);
+	CHECK(sv2_ffi_noise_responder_new_with_authority(zero, 3600, now) == NULL);
+	CHECK(sv2_ffi_noise_responder_new_with_authority(NULL, 3600, now) == NULL);
+
 	// each step only in its place, and no message before the handshake
-	server = sv2_ffi_noise_responder_new(authority_pk, authority_sk, 3600);
+	server = sv2_ffi_noise_responder_new(static_sk, cert);
 	miner = sv2_ffi_noise_initiator_new(authority_pk);
 	CHECK(server != NULL && miner != NULL);
 	memset(&m, 0, sizeof(m));
@@ -139,10 +220,13 @@ static void test_handshake(void) {
 	CHECK_EQ(sv2_ffi_noise_initiator_step0(server, act1), SV2_FFI_ERR_STATE);
 	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_ERR_STATE);
-	CHECK_EQ(sv2_ffi_noise_responder_step1(miner, act1, now, act2), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(miner, act1, act2), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(NULL, act1, act2), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(server, NULL, act2), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_noise_initiator_step2(server, act2, now), SV2_FFI_ERR_STATE);
-	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, now, act2), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, now, act2), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_noise_responder_step1(server, act1, act2), SV2_FFI_ERR_STATE);
 	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_noise_initiator_step2(miner, act2, now), SV2_FFI_ERR_STATE);
 	sv2_ffi_noise_free(server);
@@ -207,6 +291,13 @@ static void test_transport_and_messages(void) {
 	CHECK_EQ(back.u.setup_connection.endpoint_port, 3336);
 	CHECK(str_eq(back.u.setup_connection.vendor, "capi_test"));
 	CHECK(str_eq(back.u.setup_connection.endpoint_host, "pool.example.org"));
+	// a protocol the crates have no name for goes through as it is: it is
+	// the server's to refuse
+	m.u.setup_connection.protocol = 3;
+	CHECK_EQ(send_msg(miner, server, &m, 4096, 0, &back), SV2_FFI_OK);
+	CHECK_EQ(back.msg_type, SV2_FFI_MSG_SETUP_CONNECTION);
+	CHECK_EQ(back.u.setup_connection.protocol, 3);
+	m.u.setup_connection.protocol = 0;
 
 	// what the encoder refuses leaves the session as it was
 	CHECK_EQ(sv2_ffi_noise_encode(miner, &m, wire, 10), SV2_FFI_ERR_OVERFLOW);
@@ -396,11 +487,11 @@ static void test_channels(void) {
 	int32_t status = 99, r = 0;
 
 	memset(easy, 0xff, sizeof(easy));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
 	CHECK(a != NULL);
 	if (!a) return;
 	CHECK_EQ(sv2_ffi_extranonce_allocator_rollable_size(a), 8);
-	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 0) == NULL);
+	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 0, 0, seed) == NULL);
 
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
@@ -453,6 +544,8 @@ static void test_channels(void) {
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ch, &job, &job_id), SV2_FFI_OK);
 	CHECK(job_id != 0);
 	CHECK_EQ(sv2_ffi_extended_channel_job_target(ch, job_id, target), SV2_FFI_ERR_CH_JOB_ID);
+	// the allocator is told of a tip before a channel is put on it
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, zero), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_extended_channel_activate_job(ch, job_id + 1, zero, 0x1d00ffff, 1700000000), SV2_FFI_ERR_CH_JOB_ID);
 	CHECK_EQ(sv2_ffi_extended_channel_activate_job(ch, job_id, zero, 0x1d00ffff, 1700000000), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_extended_channel_job_target(ch, job_id, target), SV2_FFI_OK);
@@ -513,6 +606,8 @@ static void test_channels(void) {
 
 	// a block, under a tip whose nbits about one hash in two meets
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ch, &job, &job_id), SV2_FFI_OK);
+	// the allocator is told of a tip before a channel is put on it
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_extended_channel_activate_job(ch, job_id, tip, 0x207fffff, 1700000100), SV2_FFI_OK);
 	share.job_id = job_id;
 	share.ntime = 1700000101;
@@ -550,6 +645,117 @@ static void test_channels(void) {
 	sv2_ffi_extranonce_allocator_free(NULL);
 }
 
+// The prefix of a freed channel is not handed out again while a share
+// could still be accepted on a prev_hash the channel worked on.
+static void test_freed_prefix_stays_reserved(void) {
+	static const uint8_t local[2] = {0xaa, 0xbb};
+	static const uint8_t other_seed[16] = {0xff};
+	uint8_t easy[32], tip[32] = {1}, first[32], second[32];
+	struct Sv2FfiExtranonceAllocator *a;
+	struct Sv2FfiExtendedChannel *ch;
+	struct Sv2FfiStandardChannel *std;
+	Sv2FfiChannelOpen o;
+	int32_t status = 99;
+	int i;
+
+	memset(easy, 0xff, sizeof(easy));
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 1;
+	o.user_identity = bytes("worker", 6);
+	o.nominal_hash_rate = 1.0e6f;
+	o.max_target = easy;
+	o.min_extranonce_size = 8;
+	o.share_batch_size = 1;
+	o.expected_shares_per_minute = 8.0f;
+
+	// room for one channel, and two random bytes in each prefix
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 13, 1, 2, seed);
+	CHECK(a != NULL);
+	if (!a) return;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_rollable_size(a), 8);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(NULL, tip), SV2_FFI_ERR_INVALID);
+
+	ch = sv2_ffi_extended_channel_new(a, &o, &status);
+	CHECK(ch != NULL);
+	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ch, first, sizeof(first)), 5);
+	sv2_ffi_extended_channel_free(ch);
+
+	// under the same tip, and under the three that follow it
+	for (i = 0; i < 4; i++) {
+		CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+		CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
+		tip[0]++;
+		CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
+	}
+	// the first tip is forgotten: the index is free again
+	ch = sv2_ffi_extended_channel_new(a, &o, &status);
+	CHECK(ch != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ch, second, sizeof(second)), 5);
+	CHECK(memcmp(first, second, 3) == 0);
+	sv2_ffi_extended_channel_free(ch);
+
+	// the random bytes have to fit too, and there is no allocator without
+	// a seed
+	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 11, seed) == NULL);
+	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, NULL) == NULL);
+	sv2_ffi_extranonce_allocator_free(a);
+
+	// a standard channel's prefix is reserved the same way
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed);
+	CHECK(a != NULL);
+	if (!a) return;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
+	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	CHECK(std != NULL);
+	sv2_ffi_standard_channel_free(std);
+	for (i = 0; i < 4; i++) {
+		CHECK(sv2_ffi_standard_channel_new(a, &o, &status) == NULL);
+		CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
+		tip[0]++;
+		CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
+	}
+	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	CHECK(std != NULL);
+	sv2_ffi_standard_channel_free(std);
+	sv2_ffi_extranonce_allocator_free(a);
+
+	// the prefixes are the seed's: the same one gives the same prefixes,
+	// another one gives others
+	for (i = 0; i < 3; i++) {
+		a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 16, 1024, 4, i < 2 ? seed : other_seed);
+		CHECK(a != NULL);
+		if (!a) return;
+		ch = sv2_ffi_extended_channel_new(a, &o, &status);
+		CHECK(ch != NULL);
+		CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ch, i == 0 ? first : second, 32), 8);
+		sv2_ffi_extended_channel_free(ch);
+		sv2_ffi_extranonce_allocator_free(a);
+		if (i > 0) CHECK((memcmp(first, second, 8) == 0) == (i == 1));
+	}
+
+	// a request the channel refuses has used a prefix, which is reserved
+	// like a freed channel's; one the allocator refuses has used none
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 2, 0, seed);
+	CHECK(a != NULL);
+	if (!a) return;
+	o.min_extranonce_size = 32;
+	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	o.min_extranonce_size = 8;
+	o.expected_shares_per_minute = 0.0f;
+	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	CHECK(sv2_ffi_standard_channel_new(a, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	o.expected_shares_per_minute = 8.0f;
+	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
+	sv2_ffi_extranonce_allocator_free(a);
+}
+
 static void test_standard_channel(void) {
 	static const uint8_t local[] = {0xcc};
 	uint8_t easy[32], prefix[32], target[32], derived[32], root[32], hash[32], zero[32] = {0}, tip[32] = {2};
@@ -564,7 +770,7 @@ static void test_standard_channel(void) {
 	int32_t status = 99, r = 0, prefix_len, valid = 0, blocks = 0;
 
 	memset(easy, 0xff, sizeof(easy));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 16);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 16, 0, seed);
 	CHECK(a != NULL);
 	if (!a) return;
 
@@ -617,6 +823,8 @@ static void test_standard_channel(void) {
 	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(ch, &job, &job_id, root), SV2_FFI_OK);
 	CHECK(memcmp(root, zero, 32) != 0);
 	CHECK_EQ(sv2_ffi_standard_channel_job_target(ch, job_id, target), SV2_FFI_ERR_CH_JOB_ID);
+	// the allocator is told of a tip before a channel is put on it
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_standard_channel_activate_job(ch, job_id, tip, 0x207fffff, 1700000000), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_standard_channel_job_target(ch, job_id, target), SV2_FFI_OK);
 	CHECK(memcmp(target, easy, 32) == 0);
@@ -655,6 +863,8 @@ static void test_standard_channel(void) {
 	old_job = job_id;
 	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(ch, &job, &job_id, root), SV2_FFI_OK);
 	tip[0] = 3;
+	// the allocator is told of a tip before a channel is put on it
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_standard_channel_activate_job(ch, job_id, tip, 0x207fffff, 1700000200), SV2_FFI_OK);
 	share.job_id = old_job;
 	share.nonce = 1000;
@@ -697,7 +907,7 @@ static void test_client_extended_channel(void) {
 	harder[31] = 0x0f;
 	memset(path, 0x3c, sizeof(path));
 
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
 	CHECK(a != NULL);
 	if (!a) return;
 
@@ -801,6 +1011,8 @@ static void test_client_extended_channel(void) {
 	snp.nbits = 0x207fffff;
 	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_new_prev_hash(cli, &snp), SV2_FFI_ERR_CH_JOB_ID);
 	snp.job_id = job_id;
+	// the allocator is told of a tip before a channel is put on it
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_extended_channel_activate_job(srv, job_id, tip, 0x207fffff, 1700000000), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_new_prev_hash(cli, &snp), SV2_FFI_OK);
 
@@ -928,7 +1140,7 @@ static void test_client_standard_channel(void) {
 	memset(easy, 0xff, sizeof(easy));
 	memset(harder, 0xff, sizeof(harder));
 	harder[31] = 0x0f;
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 16);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 16, 0, seed);
 	CHECK(a != NULL);
 	if (!a) return;
 
@@ -1016,6 +1228,8 @@ static void test_client_standard_channel(void) {
 	snp.nbits = 0x207fffff;
 	CHECK_EQ(sv2_ffi_client_standard_channel_on_set_new_prev_hash(cli, &snp), SV2_FFI_ERR_CH_JOB_ID);
 	snp.job_id = job_id;
+	// the allocator is told of a tip before a channel is put on it
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_standard_channel_activate_job(srv, job_id, tip, 0x207fffff, 1700000000), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_client_standard_channel_on_set_new_prev_hash(cli, &snp), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_client_standard_channel_set_target(cli, harder), SV2_FFI_OK);
@@ -1277,9 +1491,11 @@ static void test_client_group_channel(void) {
 
 int main(void) {
 	test_keys();
+	test_certificate();
 	test_handshake();
 	test_transport_and_messages();
 	test_channels();
+	test_freed_prefix_stays_reserved();
 	test_standard_channel();
 	test_client_extended_channel();
 	test_client_standard_channel();

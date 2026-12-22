@@ -33,20 +33,20 @@ pub struct Miner {
 }
 
 impl Miner {
-    /// Run the handshake with `server`, a fresh responder of the authority
-    /// `pk`.
+    /// Run the handshake with `server`, a fresh responder whose certificate
+    /// the authority `pk` signed.
     ///
     /// # Safety
     /// `server` must be a live session.
-    pub unsafe fn connect(server: *mut Sv2FfiNoise, pk: &[u8; 32], now: u32) -> Self {
+    pub unsafe fn connect(server: *mut Sv2FfiNoise, pk: &[u8; 32]) -> Self {
         let h = Handshake::initiator(Initiator::from_raw_k(*pk).unwrap());
         let (act1, h) = h.step_0().unwrap();
         let mut act2 = [0u8; SV2_FFI_ACT2_SIZE];
         assert_eq!(
-            unsafe { sv2_ffi_noise_responder_step1(server, act1.payload().as_ptr(), now, act2.as_mut_ptr()) },
+            unsafe { sv2_ffi_noise_responder_step1(server, act1.payload().as_ptr(), act2.as_mut_ptr()) },
             SV2_FFI_OK
         );
-        let (encrypt, decrypt) = h.step_2_with_now(act2, now).unwrap().split();
+        let (encrypt, decrypt) = h.step_2_with_now(act2, NOW).unwrap().0.split();
         Miner {
             encrypt,
             decrypt: Some(decrypt),
@@ -92,15 +92,48 @@ pub fn frame(extension_type: u16, msg_type: u8, payload: &[u8]) -> Vec<u8> {
     f
 }
 
-/// One authority for every run.
-pub fn authority() -> &'static ([u8; 32], [u8; 32]) {
-    static KEYS: std::sync::OnceLock<([u8; 32], [u8; 32])> = std::sync::OnceLock::new();
-    KEYS.get_or_init(|| {
-        let (mut sk, mut pk) = ([0u8; 32], [0u8; 32]);
-        assert_eq!(
-            unsafe { sv2_ffi_authority_keypair_generate(sk.as_mut_ptr(), pk.as_mut_ptr()) },
-            SV2_FFI_OK
-        );
-        (sk, pk)
+/// What a responder is built from, and the authority key a miner pins.
+pub struct Server {
+    pub static_sk: [u8; 32],
+    pub certificate: [u8; SV2_FFI_CERTIFICATE_SIZE],
+    pub authority_pk: [u8; 32],
+}
+
+/// One authority, static key and certificate for every run, valid for an
+/// hour from `NOW`.
+pub fn server() -> &'static Server {
+    static SERVER: std::sync::OnceLock<Server> = std::sync::OnceLock::new();
+    SERVER.get_or_init(|| {
+        let (mut sk, mut authority_pk) = ([0u8; 32], [0u8; 32]);
+        let (mut static_sk, mut static_pk) = ([0u8; 32], [0u8; 32]);
+        let mut certificate = [0u8; SV2_FFI_CERTIFICATE_SIZE];
+        unsafe {
+            assert_eq!(
+                sv2_ffi_authority_keypair_generate(sk.as_mut_ptr(), authority_pk.as_mut_ptr()),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_authority_keypair_generate(static_sk.as_mut_ptr(), static_pk.as_mut_ptr()),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_certificate_sign(
+                    sk.as_ptr(),
+                    static_pk.as_ptr(),
+                    NOW,
+                    NOW + 3600,
+                    certificate.as_mut_ptr()
+                ),
+                SV2_FFI_OK
+            );
+        }
+        Server {
+            static_sk,
+            certificate,
+            authority_pk,
+        }
     })
 }
+
+/// The time every handshake runs at.
+pub const NOW: u32 = 1_700_000_000;

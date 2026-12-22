@@ -307,7 +307,7 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             assert!(!a.is_null());
             assert_eq!(sv2_ffi_extranonce_allocator_rollable_size(a), 8);
 
@@ -385,7 +385,7 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             let mut status = 99;
             let ch = sv2_ffi_standard_channel_new(a, &open(9, &easy), &mut status);
             assert!(!ch.is_null(), "{status}");
@@ -458,7 +458,7 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             let mut status = 99;
             let ch = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
             assert!(!ch.is_null(), "{status}");
@@ -545,7 +545,7 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             let mut status = 99;
             let o = Sv2FfiChannelOpen {
                 no_version_rolling: true,
@@ -596,7 +596,7 @@ mod tests {
         let (prefix, suffix) = coinbase();
         let (t1, t2) = (target_top(0x7f), target_top(0x3f));
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             let mut status = 99;
             let ch = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
             assert!(!ch.is_null(), "{status}");
@@ -651,7 +651,7 @@ mod tests {
     fn a_target_stays_at_or_below_max_target() {
         let (max, current, lower) = (target_top(0x7f), target_top(0x3f), target_top(0x0f));
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             let mut status = 99;
             let ch = sv2_ffi_extended_channel_new(a, &open(7, &max), &mut status);
             assert!(!ch.is_null(), "{status}");
@@ -697,8 +697,7 @@ mod tests {
 
     // What a decoded OpenMiningChannel or UpdateChannel can carry in
     // nominal_hash_rate: the crate refuses a rate that is negative or not
-    // finite with a status, and a refused open gives its prefix back to the
-    // allocator.
+    // finite with a status.
     #[test]
     fn a_hash_rate_that_is_not_one_is_refused() {
         let easy = [0xffu8; 32];
@@ -712,9 +711,7 @@ mod tests {
             (f32::MAX, SV2_FFI_OK),
         ];
         unsafe {
-            // room for two channels: a prefix kept by a refused open would
-            // run the allocator out below
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 2);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             for (rate, expected) in rates {
                 let o = Sv2FfiChannelOpen {
                     nominal_hash_rate: rate,
@@ -759,7 +756,7 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             let mut status = 99;
             let ch = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
             assert!(!ch.is_null(), "{status}");
@@ -797,7 +794,7 @@ mod tests {
         let (prefix, suffix) = coinbase();
         let path_hashes = [0x11u8; 64];
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
             assert!(!a.is_null());
 
             // Extended server + client round-trip

@@ -20,9 +20,10 @@ libfuzzer-sys = "0.4.13"
 sv2_ffi = { path = ".." }
 # the miner of message_decode and noise_transport: a peer that sends frames
 # the C API would never encode, as SRI roles drive codec_sv2
-codec_sv2 = { version = "8.0.0", features = ["noise_sv2"] }
-framing_sv2 = "9.0.0"
-noise_sv2 = "2.1.0"
+# the same release candidate as ../Cargo.toml, until it is on crates.io
+codec_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1", features = ["noise_sv2"] }
+framing_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1" }
+noise_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1" }
 
 [[bin]]
 name = "message_decode"

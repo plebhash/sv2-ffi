@@ -13,7 +13,7 @@ use core::slice;
 use binary_sv2::{Seq0255, Seq064K, Str0255, Sv2Option, B0255, B032, B064K, U256};
 use codec_sv2::EncodableFrame;
 use common_messages_sv2::{
-    ChannelEndpointChanged, Protocol, Reconnect, SetupConnection, SetupConnectionError, SetupConnectionSuccess,
+    ChannelEndpointChanged, Reconnect, SetupConnection, SetupConnectionError, SetupConnectionSuccess,
 };
 use framing_sv2::{framing::MessageFrame, header::Header};
 use mining_sv2::{
@@ -26,7 +26,7 @@ use mining_sv2::{
 use parsers_sv2::{AnyMessage, CommonMessages, IsSv2Message, Mining, ParserError};
 
 use crate::ffi::{binary_err, Sv2FfiBytes};
-use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_ERR_UNSUPPORTED};
+use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_ERR_UNKNOWN_EXTENSION, SV2_FFI_ERR_UNSUPPORTED};
 
 /////////////////////////////////
 // Message types
@@ -128,6 +128,9 @@ const _: () = {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiSetupConnection {
+    /// The subprotocol asked for.  Any value is encoded and decoded as it
+    /// is, one the crates have no name for included: nothing here refuses
+    /// it, and answering it with SetupConnection.Error is the receiver's
     pub protocol: u8,
     pub min_version: u16,
     pub max_version: u16,
@@ -550,7 +553,7 @@ unsafe fn to_any(m: &Sv2FfiMessage) -> Result<AnyMessage<'_>, i32> {
             SV2_FFI_MSG_SETUP_CONNECTION => {
                 let c = &m.u.setup_connection;
                 CommonMessages::SetupConnection(SetupConnection {
-                    protocol: Protocol::try_from(c.protocol).map_err(|_| SV2_FFI_ERR_INVALID)?,
+                    protocol: c.protocol.into(),
                     min_version: c.min_version,
                     max_version: c.max_version,
                     flags: c.flags,
@@ -812,7 +815,7 @@ fn to_record(msg: &AnyMessage<'_>) -> Result<Sv2FfiMessage, i32> {
     let u = match msg {
         AnyMessage::Common(CommonMessages::SetupConnection(m)) => Sv2FfiMessageUnion {
             setup_connection: Sv2FfiSetupConnection {
-                protocol: m.protocol as u8,
+                protocol: m.protocol.into(),
                 min_version: m.min_version,
                 max_version: m.max_version,
                 flags: m.flags,
@@ -1057,23 +1060,31 @@ fn to_record(msg: &AnyMessage<'_>) -> Result<Sv2FfiMessage, i32> {
 
 fn parser_err(e: ParserError) -> i32 {
     match e {
-        // a message type or extension the crates do not know
+        // a message type the crates do not know, in the core protocol or in
+        // an extension they know
         ParserError::UnexpectedMessage(_) => SV2_FFI_ERR_UNSUPPORTED,
+        ParserError::UnknownExtension(_) => SV2_FFI_ERR_UNKNOWN_EXTENSION,
         ParserError::BinaryError(e) => binary_err(e),
         _ => SV2_FFI_ERR_INVALID,
     }
 }
 
-/// The message in a frame and its record.  Bytes after the message are
-/// left to parsers_sv2, which reads them as the TLV fields of negotiated
+/// The record of the message in a frame with `header` and `payload`.
+/// `SV2_FFI_ERR_UNSUPPORTED` is a well-formed frame of a message this API
+/// has no record for, and `SV2_FFI_ERR_UNKNOWN_EXTENSION` one of an
+/// extension the crates do not know.  Bytes after the message are left to
+/// parsers_sv2, which reads them as the TLV fields of negotiated
 /// extensions; none are negotiated here, so they are ignored.
 ///
 /// # Safety
-/// `payload` must point at `len` writable bytes that nothing else borrows
-/// during the call and that outlive the record, which points into them.
-unsafe fn parse(header: Header, payload: *mut u8, len: usize) -> Result<Sv2FfiMessage, i32> {
-    // SAFETY: forwarded to the caller; the slice lives for the decode only,
-    // so `payload` stays valid for the record's pointers
+/// The record points into `payload`, which must outlive it and not be
+/// borrowed again while the record is in use.
+pub(crate) unsafe fn decode(header: Header, payload: &mut [u8]) -> Result<Sv2FfiMessage, i32> {
+    // Every pointer of the record comes from this one, taken before the
+    // slice is lent to the decode.
+    let (payload, len) = (payload.as_mut_ptr(), payload.len());
+    // SAFETY: `payload` points at `len` bytes; the slice lives for the
+    // decode only, so `payload` stays valid for the record's pointers
     let bytes = unsafe { slice::from_raw_parts_mut(payload, len) };
     let msg = AnyMessage::try_from((header, bytes)).map_err(parser_err)?;
     let mut record = to_record(&msg)?;
@@ -1102,61 +1113,6 @@ unsafe fn parse(header: Header, payload: *mut u8, len: usize) -> Result<Sv2FfiMe
         _ => {}
     }
     Ok(record)
-}
-
-/// Puts back the protocol byte of a SetupConnection decoded with it masked,
-/// however the decode ends.
-struct RestoreProtocol {
-    at: *mut u8,
-    raw: u8,
-}
-
-impl Drop for RestoreProtocol {
-    fn drop(&mut self) {
-        // SAFETY: `at` is the first byte of a payload that outlives the
-        // guard, and the record's pointers into it derive from `at` too
-        unsafe { *self.at = self.raw };
-    }
-}
-
-/// The record of the message in a frame with `header` and `payload`.
-/// `SV2_FFI_ERR_UNSUPPORTED` is a well-formed frame of a message or an
-/// extension this API has no record for.
-///
-/// # Safety
-/// The record points into `payload`, which must outlive it and not be
-/// borrowed again while the record is in use.
-pub(crate) unsafe fn decode(header: Header, payload: &mut [u8]) -> Result<Sv2FfiMessage, i32> {
-    // Every pointer into the payload, the record's and the one that puts the
-    // protocol byte back, comes from `at`: a borrow of `payload` itself taken
-    // after it would invalidate it.
-    let (at, len) = (payload.as_mut_ptr(), payload.len());
-    // SAFETY: forwarded to the caller
-    let r = unsafe { parse(header, at, len) };
-    let setup_connection =
-        header.ext_type_without_channel_msg() == 0 && header.msg_type() == SV2_FFI_MSG_SETUP_CONNECTION;
-    match r {
-        // Stopgap: common_messages_sv2 refuses a `protocol` it has no value
-        // for instead of decoding the byte, so a role could not answer
-        // SetupConnection.Error (unsupported-protocol) as spec §3.6.1
-        // requires.  Decode the rest with the byte masked and hand the real
-        // value back.  This goes once the crate decodes the byte itself.
-        Err(code) if code != SV2_FFI_ERR_UNSUPPORTED && setup_connection && len > 0 => {
-            // SAFETY: `at` points at `len` bytes, and `len` is not 0
-            let raw = unsafe { *at };
-            if Protocol::try_from(raw).is_ok() {
-                return Err(code);
-            }
-            // SAFETY: as above
-            unsafe { *at = 0 };
-            let _restore = RestoreProtocol { at, raw };
-            // SAFETY: forwarded to the caller
-            let mut record = unsafe { parse(header, at, len)? };
-            record.u.setup_connection.protocol = raw;
-            Ok(record)
-        }
-        r => r,
-    }
 }
 
 /// A record as the crates' frame, ready to serialize.  AnyMessage itself
@@ -1225,7 +1181,7 @@ pub(crate) unsafe fn frame(m: &Sv2FfiMessage) -> Result<Vec<u8>, i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_TRUNCATED};
+    use crate::SV2_FFI_ERR_INTERNAL;
 
     const H: usize = Header::SIZE;
 
@@ -1594,16 +1550,8 @@ mod tests {
         let c = unsafe { m.u.setup_connection };
         assert_eq!((c.protocol, c.min_version, c.endpoint_port), (3, 2, 3336));
         assert_eq!(unsafe { c.vendor.as_slice() }.unwrap(), b"Bitaxe");
-        assert_eq!(frame[H], 3, "the payload is left as it was");
-        // cut short, it fails like any other, and the byte is still put back
-        let n = frame.len();
-        assert_eq!(decode_frame(&mut frame[..n - 1]).err(), Some(SV2_FFI_ERR_TRUNCATED));
-        assert_eq!(frame[H], 3);
-        // the encoder has no byte to put on the wire for it
-        assert_eq!(
-            unsafe { super::frame(&setup_connection(3)) }.err(),
-            Some(SV2_FFI_ERR_INVALID)
-        );
+        // and the encoder puts the same byte on the wire
+        assert_eq!(encode(&setup_connection(3)), frame);
     }
 
     // What follows a message is parsers_sv2's to read, as TLV fields of the
@@ -1624,8 +1572,8 @@ mod tests {
     }
 
     // Dispatch is the crate's: unknown types and extensions are reported as
-    // such, and the channel_msg bit of a frame is not compared with the
-    // message's, as parsers_sv2 does not.
+    // such, and a frame whose channel_msg bit is not the one its message
+    // type has is refused, as parsers_sv2 does.
     #[test]
     fn dispatch_follows_parsers_sv2() {
         let mut unknown = encode(&setup_connection(0));
@@ -1633,16 +1581,13 @@ mod tests {
         assert_eq!(decode_frame(&mut unknown).err(), Some(SV2_FFI_ERR_UNSUPPORTED));
         let mut extension = encode(&setup_connection(0));
         extension[0] = 0x05;
-        assert_eq!(decode_frame(&mut extension).err(), Some(SV2_FFI_ERR_UNSUPPORTED));
+        assert_eq!(decode_frame(&mut extension).err(), Some(SV2_FFI_ERR_UNKNOWN_EXTENSION));
         // RequestExtensions: extension 1, type 0; request_id 1 then one
         // requested extension, 0x0002
         let mut request = vec![0x01, 0x00, 0x00, 0x06, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00];
         assert_eq!(decode_frame(&mut request).err(), Some(SV2_FFI_ERR_UNSUPPORTED));
         let mut wrong_bit = encode(&setup_connection(0));
         wrong_bit[1] |= 0x80;
-        assert_eq!(
-            decode_frame(&mut wrong_bit).map(|m| m.msg_type),
-            Ok(SV2_FFI_MSG_SETUP_CONNECTION)
-        );
+        assert_eq!(decode_frame(&mut wrong_bit).err(), Some(SV2_FFI_ERR_INVALID));
     }
 }

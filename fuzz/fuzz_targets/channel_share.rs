@@ -65,7 +65,7 @@ fuzz_target!(|data: &[u8]| {
     let max_target = inp.target();
     let (good_prefix, good_suffix) = coinbase();
     unsafe {
-        let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 64);
+        let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 64, 0, [7u8; 16].as_ptr());
         assert!(!a.is_null());
         let open = Sv2FfiChannelOpen {
             channel_id: 1,

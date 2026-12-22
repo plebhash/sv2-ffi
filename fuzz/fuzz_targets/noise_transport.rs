@@ -14,7 +14,7 @@
 mod miner;
 
 use libfuzzer_sys::fuzz_target;
-use miner::{authority, frame, Miner};
+use miner::{frame, server, Miner};
 use sv2_ffi::*;
 
 /// Feed `input` to the server `step` bytes at a time.  Every frame that
@@ -43,29 +43,29 @@ unsafe fn read_all(n: *mut Sv2FfiNoise, mut input: &[u8], step: usize, seen: &mu
 }
 
 fuzz_target!(|data: &[u8]| {
-    let (sk, pk) = authority();
+    let keys = server();
+    let pk = &keys.authority_pk;
     let [mode, step, flip_hi, flip_lo, rest @ ..] = data else {
         return;
     };
-    let now = 1_700_000_000;
     let step = 1 + *step as usize * 3;
     unsafe {
-        let server = sv2_ffi_noise_responder_new(pk.as_ptr(), sk.as_ptr(), 3600);
+        let server = sv2_ffi_noise_responder_new(keys.static_sk.as_ptr(), keys.certificate.as_ptr());
         assert!(!server.is_null());
         match mode % 3 {
             0 => {
                 if rest.len() >= SV2_FFI_ACT1_SIZE {
                     let mut act2 = [0u8; SV2_FFI_ACT2_SIZE];
-                    let r = sv2_ffi_noise_responder_step1(server, rest.as_ptr(), now, act2.as_mut_ptr());
+                    let r = sv2_ffi_noise_responder_step1(server, rest.as_ptr(), act2.as_mut_ptr());
                     assert_ne!(r, SV2_FFI_ERR_INTERNAL);
                 }
             }
             1 => {
-                let _miner = Miner::connect(server, pk, now);
+                let _miner = Miner::connect(server, pk);
                 read_all(server, rest, step, &mut Vec::new());
             }
             _ => {
-                let mut miner = Miner::connect(server, pk, now);
+                let mut miner = Miner::connect(server, pk);
                 // frames: 3 bytes of header choice (extension, type), one
                 // length byte, then that many payload bytes
                 let (mut sent, mut wire, mut input) = (Vec::new(), Vec::new(), rest);
