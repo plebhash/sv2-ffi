@@ -53,6 +53,9 @@ pub struct Sv2FfiNoise {
     // the frame of the last record sv2_ffi_noise_try_decode() handed out,
     // whose byte fields point into it
     frame: Option<SerializedFrame>,
+    // where the encoder encrypts a frame before it is copied out: kept, so
+    // that it is allocated once for the largest message sent
+    wire: Vec<u8>,
 }
 
 impl Sv2FfiNoise {
@@ -62,6 +65,7 @@ impl Sv2FfiNoise {
             encoder: NoiseEncoder::new(),
             decoder: NoiseDecoder::new(),
             frame: None,
+            wire: Vec::new(),
         })
     }
 
@@ -456,16 +460,13 @@ pub unsafe extern "C" fn sv2_ffi_noise_encode(
             if total > out.len() {
                 return Err(SV2_FFI_ERR_OVERFLOW);
             }
-            match n.encoder.encode_transport(Raw(&plain), encrypt) {
-                Ok(wire) => {
-                    let wire: &[u8] = wire.as_ref();
-                    if wire.len() != total {
-                        return Err(n.kill(SV2_FFI_ERR_CRYPTO));
-                    }
-                    out[..total].copy_from_slice(wire);
+            n.wire.clear();
+            match n.encoder.encode_transport_into(Raw(&plain), encrypt, &mut n.wire) {
+                Ok(()) if n.wire.len() == total => {
+                    out[..total].copy_from_slice(&n.wire);
                     Ok(total as i32)
                 }
-                Err(_) => Err(n.kill(SV2_FFI_ERR_CRYPTO)),
+                _ => Err(n.kill(SV2_FFI_ERR_CRYPTO)),
             }
         })())
     })
