@@ -283,7 +283,11 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_job_target(
 /// `prev_hash` (32 bytes as on the wire), `nbits`, `ntime_start`.  The
 /// active and past jobs go stale, and the other future jobs are dropped: a
 /// share on one of those is `SV2_FFI_ERR_SHARE_JOB_ID`, not
-/// `SV2_FFI_ERR_SHARE_STALE`.  Report the tip to the allocator first
+/// `SV2_FFI_ERR_SHARE_STALE`.  The channel keeps the hashes of the shares
+/// it accepted under this tip and under the `SV2_FFI_PAST_PREV_HASHES` it
+/// left before it, so a share accepted on a tip is a duplicate when the
+/// channel comes back to it.  It forgets older tips: do not move a channel
+/// back to one, and report every tip to the allocator first
 /// (`sv2_ffi_extranonce_allocator_set_prev_hash()`), whose window is one
 /// for all its channels.
 ///

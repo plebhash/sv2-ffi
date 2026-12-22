@@ -392,6 +392,13 @@ static void test_transport_and_messages(void) {
 	back = m;
 	back.u.setup_connection.vendor = bytes(NULL, 5);
 	CHECK_EQ(sv2_ffi_noise_encode(miner, &back, wire, sizeof(wire)), SV2_FFI_ERR_INVALID);
+	// a string holds printable ASCII alone
+	back.u.setup_connection.vendor = bytes("\x7f", 1);
+	CHECK_EQ(sv2_ffi_noise_encoded_size(&back), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_noise_encode(miner, &back, wire, sizeof(wire)), SV2_FFI_ERR_INVALID);
+	back.u.setup_connection.vendor = bytes("caf\xc3\xa9", 5);
+	CHECK_EQ(sv2_ffi_noise_encode(miner, &back, wire, sizeof(wire)), SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_noise_is_transport(miner));
 	m.msg_type = SV2_FFI_MSG_OPEN_STANDARD_MINING_CHANNEL;
 	memset(&m.u.open_standard_mining_channel, 0, sizeof(m.u.open_standard_mining_channel));
 	m.u.open_standard_mining_channel.user_identity = bytes("worker", 6);
@@ -870,6 +877,251 @@ static void test_freed_prefix_stays_reserved(void) {
 	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
 	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &reserved), SV2_FFI_OK);
 	CHECK_EQ(reserved, 2);
+	sv2_ffi_extranonce_allocator_free(a);
+}
+
+// A channel remembers the shares it accepted under the tips it left last:
+// the same header under a job of a tip it comes back to is a duplicate,
+// until the tip is forgotten.  The client standard channel keeps its
+// hashes as the client extended one does, in channels_sv2's client
+// ShareAccounting, and is not repeated here.
+static void test_tip_memory(void) {
+	static const uint8_t local[2] = {0xaa, 0xbb};
+	uint8_t easy[32], hash[32], root[32], pfx[32], extranonce[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+	uint8_t tip_a[32] = {0xa}, tip[32] = {0};
+	struct Sv2FfiExtranonceAllocator *a;
+	struct Sv2FfiExtendedChannel *ext;
+	struct Sv2FfiStandardChannel *std;
+	struct Sv2FfiClientExtendedChannel *cli;
+	Sv2FfiChannelOpen o;
+	Sv2FfiClientChannelOpen co;
+	Sv2FfiPrebuiltJob job;
+	Sv2FfiNewExtendedMiningJob mj;
+	Sv2FfiSetNewPrevHashMining snp;
+	Sv2FfiSubmitSharesExtended es;
+	Sv2FfiSubmitSharesStandard ss;
+	uint32_t job_id = 0;
+	int32_t status = 99, pfx_len;
+	int visit, i;
+
+	memset(easy, 0xff, sizeof(easy));
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 7;
+	o.user_identity = bytes("worker", 6);
+	o.nominal_hash_rate = 1.0e6f;
+	o.max_target = easy;
+	o.min_extranonce_size = 8;
+	o.share_batch_size = 1;
+	o.expected_shares_per_minute = 8.0f;
+	ext = sv2_ffi_extended_channel_new(a, &o, &status);
+	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	CHECK(a != NULL && ext != NULL && std != NULL);
+	if (!a || !ext || !std) return;
+	CHECK_EQ(sv2_ffi_extended_channel_set_target(ext, easy), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_set_target(std, easy), SV2_FFI_OK);
+	pfx_len = sv2_ffi_extended_channel_extranonce_prefix(ext, pfx, sizeof(pfx));
+	memset(&co, 0, sizeof(co));
+	co.channel_id = 7;
+	co.user_identity = bytes("worker", 6);
+	co.nominal_hash_rate = 1.0e6f;
+	co.target = easy;
+	co.extranonce_prefix = bytes(pfx, (size_t)pfx_len);
+	co.extranonce_size = 8;
+	cli = sv2_ffi_client_extended_channel_new(&co, &status);
+	CHECK(cli != NULL);
+	if (!cli) return;
+
+	memset(&job, 0, sizeof(job));
+	job.version = 0x20000000;
+	job.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	job.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	job.merkle_path = bytes(NULL, 0);
+	memset(&mj, 0, sizeof(mj));
+	mj.channel_id = 7;
+	mj.version = 0x20000000;
+	mj.version_rolling_allowed = true;
+	mj.merkle_path = bytes(NULL, 0);
+	mj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	mj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	memset(&snp, 0, sizeof(snp));
+	snp.channel_id = 7;
+	snp.ntime_start = 1700000000;
+	snp.nbits = 0x1d00ffff;
+	memset(&es, 0, sizeof(es));
+	es.channel_id = 7;
+	es.nonce = 42;
+	es.ntime = 1700000001;
+	es.version = 0x20000000;
+	es.extranonce = bytes(extranonce, sizeof(extranonce));
+	memset(&ss, 0, sizeof(ss));
+	ss.channel_id = 7;
+	ss.nonce = 42;
+	ss.ntime = 1700000001;
+	ss.version = 0x20000000;
+
+// the same job bytes as a new future job, activated under `t`, on the three
+// channels; the share of each is left pointing at it
+#define MOVE_TO(t)                                                                                    \
+	do {                                                                                              \
+		CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, (t)), SV2_FFI_OK);                     \
+		CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &job, &job_id), SV2_FFI_OK);              \
+		CHECK_EQ(sv2_ffi_extended_channel_activate_job(ext, job_id, (t), 0x1d00ffff, 1700000000),     \
+		         SV2_FFI_OK);                                                                         \
+		es.job_id = job_id;                                                                           \
+		mj.job_id = job_id;                                                                           \
+		snp.job_id = job_id;                                                                          \
+		memcpy(snp.prev_hash, (t), 32);                                                               \
+		CHECK_EQ(sv2_ffi_client_extended_channel_on_new_extended_mining_job(cli, &mj), SV2_FFI_OK);   \
+		CHECK_EQ(sv2_ffi_client_extended_channel_on_set_new_prev_hash(cli, &snp), SV2_FFI_OK);        \
+		CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &job, &job_id, root), SV2_FFI_OK);        \
+		CHECK_EQ(sv2_ffi_standard_channel_activate_job(std, job_id, (t), 0x1d00ffff, 1700000000),     \
+		         SV2_FFI_OK);                                                                         \
+		ss.job_id = job_id;                                                                           \
+	} while (0)
+// what each channel says of its share
+#define SHARES(expected)                                                                              \
+	do {                                                                                              \
+		CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &es, hash, NULL, 0, NULL), (expected)); \
+		CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &ss, hash, NULL, 0, NULL), (expected)); \
+		CHECK_EQ(sv2_ffi_client_extended_channel_validate_share(cli, &es, hash), (expected));         \
+	} while (0)
+
+	// accepted on A, then away and back within what a channel remembers,
+	// then away for one tip more than that
+	for (visit = 0; visit < 2; visit++) {
+		MOVE_TO(tip_a);
+		SHARES(visit == 0 ? SV2_FFI_SHARE_VALID : SV2_FFI_ERR_SHARE_DUPLICATE);
+		for (i = 0; i < SV2_FFI_PAST_PREV_HASHES + visit; i++) {
+			tip[0]++;
+			MOVE_TO(tip);
+		}
+	}
+	// Back on a tip the channels and the allocator have forgotten, which is
+	// what a caller must not let happen: done here only to show that the
+	// hash is gone.
+	MOVE_TO(tip_a);
+	SHARES(SV2_FFI_SHARE_VALID);
+#undef MOVE_TO
+#undef SHARES
+
+	sv2_ffi_client_extended_channel_free(cli);
+	sv2_ffi_extended_channel_free(ext);
+	sv2_ffi_standard_channel_free(std);
+	sv2_ffi_extranonce_allocator_free(a);
+}
+
+// What bounds the hashes a channel remembers counts every tip it
+// remembers.  A server channel refuses shares once its budget is full, and
+// a client channel forgets its oldest hash, of a tip it still remembers.
+// The standard channels keep their hashes in the ShareAccounting of their
+// extended sibling, on each side, and are not repeated here.
+static void test_seen_shares_bounds(void) {
+	static const uint8_t local[2] = {0xaa, 0xbb};
+	// what a server channel is given at the lowest share rates, and a
+	// client channel always (MIN_SEEN_SHARES_CAP and client::MAX_SEEN_SHARES
+	// of channels_sv2)
+	enum { BOUND = 4096 };
+	uint8_t easy[32], hash[32], pfx[32], extranonce[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+	uint8_t tip_a[32] = {0xa}, tip_b[32] = {0xb};
+	struct Sv2FfiExtranonceAllocator *a;
+	struct Sv2FfiExtendedChannel *srv;
+	struct Sv2FfiClientExtendedChannel *cli;
+	Sv2FfiChannelOpen o;
+	Sv2FfiClientChannelOpen co;
+	Sv2FfiPrebuiltJob job;
+	Sv2FfiNewExtendedMiningJob mj;
+	Sv2FfiSetNewPrevHashMining snp;
+	Sv2FfiSubmitSharesExtended share;
+	uint32_t job_id = 0, accepted = 0;
+	int32_t status = 99, pfx_len;
+	int t;
+
+	memset(easy, 0xff, sizeof(easy));
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 7;
+	o.user_identity = bytes("worker", 6);
+	o.nominal_hash_rate = 1.0e6f;
+	o.max_target = easy;
+	o.min_extranonce_size = 8;
+	o.share_batch_size = 1;
+	o.expected_shares_per_minute = 1.0f;
+	srv = sv2_ffi_extended_channel_new(a, &o, &status);
+	CHECK(a != NULL && srv != NULL);
+	if (!a || !srv) return;
+	CHECK_EQ(sv2_ffi_extended_channel_set_target(srv, easy), SV2_FFI_OK);
+	pfx_len = sv2_ffi_extended_channel_extranonce_prefix(srv, pfx, sizeof(pfx));
+	memset(&co, 0, sizeof(co));
+	co.channel_id = 7;
+	co.user_identity = bytes("worker", 6);
+	co.nominal_hash_rate = 1.0e6f;
+	co.target = easy;
+	co.extranonce_prefix = bytes(pfx, (size_t)pfx_len);
+	co.extranonce_size = 8;
+	cli = sv2_ffi_client_extended_channel_new(&co, &status);
+	CHECK(cli != NULL);
+	if (!cli) return;
+
+	memset(&job, 0, sizeof(job));
+	job.version = 0x20000000;
+	job.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	job.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	job.merkle_path = bytes(NULL, 0);
+	memset(&share, 0, sizeof(share));
+	share.channel_id = 7;
+	share.ntime = 1700000001;
+	share.version = 0x20000000;
+	share.extranonce = bytes(extranonce, sizeof(extranonce));
+
+	// server: half the budget under one tip and half under the next fill it
+	for (t = 0; t < 2; t++) {
+		CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, t ? tip_b : tip_a), SV2_FFI_OK);
+		CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(srv, &job, &job_id), SV2_FFI_OK);
+		CHECK_EQ(sv2_ffi_extended_channel_activate_job(srv, job_id, t ? tip_b : tip_a, 0x1d00ffff, 1700000000),
+		         SV2_FFI_OK);
+		share.job_id = job_id;
+		for (share.nonce = 0; share.nonce < BOUND / 2; share.nonce++)
+			if (sv2_ffi_extended_channel_validate_share(srv, &share, hash, NULL, 0, NULL) == SV2_FFI_SHARE_VALID)
+				accepted++;
+	}
+	CHECK_EQ(accepted, BOUND);
+	share.nonce = BOUND;
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(srv, &share, hash, NULL, 0, NULL), SV2_FFI_ERR_SHARE_BUDGET);
+
+	// client: a share of tip A, as many shares of tip B as the queue holds,
+	// and back on A, which the channel remembers, the share is new again
+	memset(&mj, 0, sizeof(mj));
+	mj.channel_id = 7;
+	mj.version = 0x20000000;
+	mj.version_rolling_allowed = true;
+	mj.merkle_path = bytes(NULL, 0);
+	mj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	mj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	memset(&snp, 0, sizeof(snp));
+	snp.channel_id = 7;
+	snp.ntime_start = 1700000000;
+	snp.nbits = 0x1d00ffff;
+	for (t = 0; t < 3; t++) {
+		mj.job_id = snp.job_id = share.job_id = (uint32_t)t + 1;
+		memcpy(snp.prev_hash, t == 1 ? tip_b : tip_a, 32);
+		CHECK_EQ(sv2_ffi_client_extended_channel_on_new_extended_mining_job(cli, &mj), SV2_FFI_OK);
+		CHECK_EQ(sv2_ffi_client_extended_channel_on_set_new_prev_hash(cli, &snp), SV2_FFI_OK);
+		if (t == 1) {
+			accepted = 0;
+			for (share.nonce = 0; share.nonce < BOUND; share.nonce++)
+				if (sv2_ffi_client_extended_channel_validate_share(cli, &share, hash) == SV2_FFI_SHARE_VALID)
+					accepted++;
+			CHECK_EQ(accepted, BOUND);
+			continue;
+		}
+		share.nonce = 42;
+		CHECK_EQ(sv2_ffi_client_extended_channel_validate_share(cli, &share, hash), SV2_FFI_SHARE_VALID);
+		CHECK_EQ(sv2_ffi_client_extended_channel_validate_share(cli, &share, hash), SV2_FFI_ERR_SHARE_DUPLICATE);
+	}
+
+	sv2_ffi_client_extended_channel_free(cli);
+	sv2_ffi_extended_channel_free(srv);
 	sv2_ffi_extranonce_allocator_free(a);
 }
 
@@ -1732,6 +1984,8 @@ int main(void) {
 	test_channels();
 	test_freed_prefix_stays_reserved();
 	test_partial_share_batch();
+	test_tip_memory();
+	test_seen_shares_bounds();
 	test_standard_channel();
 	test_client_extended_channel();
 	test_client_standard_channel();

@@ -42,7 +42,8 @@ pub use standard::*;
 pub struct Sv2FfiClientChannelOpen {
     /// `channel_id` assigned by Open{Extended,Standard}MiningChannel.Success
     pub channel_id: u32,
-    /// `user_identity` sent in Open{Extended,Standard}MiningChannel; UTF-8
+    /// `user_identity` sent in Open{Extended,Standard}MiningChannel; UTF-8,
+    /// and the message only encodes printable ASCII
     pub user_identity: Sv2FfiBytes,
     /// `nominal_hash_rate` sent in Open{Extended,Standard}MiningChannel
     pub nominal_hash_rate: f32,

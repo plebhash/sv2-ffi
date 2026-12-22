@@ -204,7 +204,11 @@
 // "invalid-non-rollable-version-bit"
 #define SV2_FFI_ERR_SHARE_VERSION_BIT -35
 
-// The hash was accepted before under this chain tip: "duplicate-share"
+// The hash was accepted before under this chain tip, an earlier visit to
+// it included while the channel still remembers that tip
+// (`SV2_FFI_PAST_PREV_HASHES`); a client channel can forget it sooner, see
+// `sv2_ffi_client_extended_channel_on_set_new_prev_hash()`:
+// "duplicate-share"
 #define SV2_FFI_ERR_SHARE_DUPLICATE -36
 
 // The extranonce is not the channel's rollable size: "bad-extranonce-size"
@@ -213,8 +217,9 @@
 // The channel has no chain tip yet, so no job can be active
 #define SV2_FFI_ERR_SHARE_NO_CHAIN_TIP -38
 
-// The accepted-share set is full for this chain tip: forgetting a hash
-// would let a share be credited twice, so the channel has to be closed
+// The accepted-share set is full.  It holds the hashes of this chain tip
+// and of the `SV2_FFI_PAST_PREV_HASHES` left before it, together: forgetting
+// one would let a share be credited twice, so the channel has to be closed
 #define SV2_FFI_ERR_SHARE_BUDGET -39
 
 // SetupConnection
@@ -332,7 +337,8 @@ typedef struct Sv2FfiBytes {
 typedef struct Sv2FfiClientChannelOpen {
   // `channel_id` assigned by Open{Extended,Standard}MiningChannel.Success
   uint32_t channel_id;
-  // `user_identity` sent in Open{Extended,Standard}MiningChannel; UTF-8
+  // `user_identity` sent in Open{Extended,Standard}MiningChannel; UTF-8,
+  // and the message only encodes printable ASCII
   struct Sv2FfiBytes user_identity;
   // `nominal_hash_rate` sent in Open{Extended,Standard}MiningChannel
   float nominal_hash_rate;
@@ -491,7 +497,8 @@ typedef struct Sv2FfiSubmitSharesStandard {
 typedef struct Sv2FfiChannelOpen {
   // The server's id for the channel
   uint32_t channel_id;
-  // `user_identity` as sent; UTF-8
+  // `user_identity` as sent; UTF-8, and printable ASCII alone when it
+  // comes from a decoded message
   struct Sv2FfiBytes user_identity;
   // `nominal_hash_rate` as sent; zero gives `max_target`
   float nominal_hash_rate;
@@ -902,8 +909,15 @@ int32_t sv2_ffi_client_extended_channel_on_new_extended_mining_job(struct Sv2Ffi
 
 // Handle a mining SetNewPrevHash: activates the matching future job, drops
 // the other future jobs, marks the previous active and past jobs stale, and
-// updates the channel's chain tip.  Returns `SV2_FFI_ERR_CH_JOB_ID` if
-// `job_id` is not in the future queue, leaving the channel untouched.
+// updates the channel's chain tip.  The hashes of the shares validated
+// under the `SV2_FFI_PAST_PREV_HASHES` tips left before this one are kept,
+// for the duplicate check of a tip the upstream comes back to, in the one
+// queue of 4096 hashes the channel has for the current tip and those
+// together (`client::MAX_SEEN_SHARES` of channels_sv2): the oldest hash
+// goes first, so a share of a tip the channel still remembers can be
+// forgotten.
+// Returns `SV2_FFI_ERR_CH_JOB_ID` if `job_id` is not in the future queue,
+// leaving the channel untouched.
 //
 // # Safety
 // `ch` must be a live channel and `msg` must be readable.
@@ -934,7 +948,11 @@ int32_t sv2_ffi_client_extended_channel_active_job(const struct Sv2FfiClientExte
 // Validate a candidate SubmitSharesExtended before sending it upstream.
 // Returns `SV2_FFI_SHARE_VALID` or `SV2_FFI_SHARE_BLOCK` with the double
 // SHA-256 block header hash in `hash` (32 bytes), or a
-// `SV2_FFI_ERR_SHARE_*` code.
+// `SV2_FFI_ERR_SHARE_*` code.  A share validated before is
+// `SV2_FFI_ERR_SHARE_DUPLICATE` only within the two limits given on
+// `sv2_ffi_client_extended_channel_on_set_new_prev_hash()`: the tips the
+// channel remembers, and the last hashes its queue holds.  Past either,
+// the same share is valid again.
 //
 // # Safety
 // `ch` must be a live channel, `share` must point at a record whose
@@ -1483,7 +1501,11 @@ int32_t sv2_ffi_extended_channel_job_target(const struct Sv2FfiExtendedChannel *
 // `prev_hash` (32 bytes as on the wire), `nbits`, `ntime_start`.  The
 // active and past jobs go stale, and the other future jobs are dropped: a
 // share on one of those is `SV2_FFI_ERR_SHARE_JOB_ID`, not
-// `SV2_FFI_ERR_SHARE_STALE`.  Report the tip to the allocator first
+// `SV2_FFI_ERR_SHARE_STALE`.  The channel keeps the hashes of the shares
+// it accepted under this tip and under the `SV2_FFI_PAST_PREV_HASHES` it
+// left before it, so a share accepted on a tip is a duplicate when the
+// channel comes back to it.  It forgets older tips: do not move a channel
+// back to one, and report every tip to the allocator first
 // (`sv2_ffi_extranonce_allocator_set_prev_hash()`), whose window is one
 // for all its channels.
 //
@@ -1812,9 +1834,10 @@ int32_t sv2_ffi_noise_initiator_step2(struct Sv2FfiNoise *n,
 bool sv2_ffi_noise_is_transport(const struct Sv2FfiNoise *n);
 
 // The number of bytes `sv2_ffi_noise_encode()` writes for `m`, or
-// `SV2_FFI_ERR_INVALID` for a record it refuses.  The record is
-// serialized to tell, so a caller whose buffer is large enough for any
-// message it sends can skip this and handle `SV2_FFI_ERR_OVERFLOW`.
+// `SV2_FFI_ERR_INVALID` for a record it refuses, for the reasons given
+// there.  The record is serialized to tell, so a caller whose buffer is
+// large enough for any message it sends can skip this and handle
+// `SV2_FFI_ERR_OVERFLOW`.
 //
 // # Safety
 // `m` must point at a record whose byte fields are readable.
@@ -1826,8 +1849,12 @@ int32_t sv2_ffi_noise_encoded_size(const struct Sv2FfiMessage *m);
 // 65519 bytes, each with its own tag.  Returns the bytes written,
 // `SV2_FFI_ERR_OVERFLOW` when `cap` is below `sv2_ffi_noise_encoded_size()`,
 // or `SV2_FFI_ERR_INVALID` for a field out of range (a `nominal_hash_rate`
-// that is negative or not finite among them) or a `msg_type` this API has
-// no record for.  None of these touch the session; a failure of the
+// that is negative or not finite, or a string field with a byte that is
+// not printable ASCII, 0x20 to 0x7E, among them) or a `msg_type` this API
+// has no record for.  The string fields are `endpoint_host`, `vendor`,
+// `hardware_version`, `firmware`, `device_id`, `new_host`,
+// `user_identity`, `reason_code` and every `error_code`; the other byte
+// fields take any byte.  None of these touch the session; a failure of the
 // encryption itself ends it.  Byte fields of `m` are read only during the
 // call.
 //
@@ -1859,7 +1886,8 @@ int32_t sv2_ffi_noise_encode(struct Sv2FfiNoise *n,
 //   `SV2_FFI_ERR_UNKNOWN_EXTENSION` is a frame of an extension the crates
 //   do not know, which a device ignores and a proxy forwards when its
 //   channel_msg bit is set.  The others are a frame that does not decode:
-//   a channel_msg bit that is not the one of the message type is
+//   a string field with a byte that is not printable ASCII, or a
+//   channel_msg bit that is not the one of the message type, are
 //   `SV2_FFI_ERR_INVALID`.  The session goes on with the next frame.
 // - `SV2_FFI_ERR_INVALID` for a NULL `n` or `out`, or a NULL `input_buf`
 //   with `in_len` above 0, and `SV2_FFI_ERR_STATE` before the handshake is

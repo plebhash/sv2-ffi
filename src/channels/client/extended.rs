@@ -272,8 +272,15 @@ pub unsafe extern "C" fn sv2_ffi_client_extended_channel_on_new_extended_mining_
 
 /// Handle a mining SetNewPrevHash: activates the matching future job, drops
 /// the other future jobs, marks the previous active and past jobs stale, and
-/// updates the channel's chain tip.  Returns `SV2_FFI_ERR_CH_JOB_ID` if
-/// `job_id` is not in the future queue, leaving the channel untouched.
+/// updates the channel's chain tip.  The hashes of the shares validated
+/// under the `SV2_FFI_PAST_PREV_HASHES` tips left before this one are kept,
+/// for the duplicate check of a tip the upstream comes back to, in the one
+/// queue of 4096 hashes the channel has for the current tip and those
+/// together (`client::MAX_SEEN_SHARES` of channels_sv2): the oldest hash
+/// goes first, so a share of a tip the channel still remembers can be
+/// forgotten.
+/// Returns `SV2_FFI_ERR_CH_JOB_ID` if `job_id` is not in the future queue,
+/// leaving the channel untouched.
 ///
 /// # Safety
 /// `ch` must be a live channel and `msg` must be readable.
@@ -363,7 +370,11 @@ pub unsafe extern "C" fn sv2_ffi_client_extended_channel_active_job(
 /// Validate a candidate SubmitSharesExtended before sending it upstream.
 /// Returns `SV2_FFI_SHARE_VALID` or `SV2_FFI_SHARE_BLOCK` with the double
 /// SHA-256 block header hash in `hash` (32 bytes), or a
-/// `SV2_FFI_ERR_SHARE_*` code.
+/// `SV2_FFI_ERR_SHARE_*` code.  A share validated before is
+/// `SV2_FFI_ERR_SHARE_DUPLICATE` only within the two limits given on
+/// `sv2_ffi_client_extended_channel_on_set_new_prev_hash()`: the tips the
+/// channel remembers, and the last hashes its queue holds.  Past either,
+/// the same share is valid again.
 ///
 /// # Safety
 /// `ch` must be a live channel, `share` must point at a record whose

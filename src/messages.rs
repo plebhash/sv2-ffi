@@ -1477,6 +1477,18 @@ mod tests {
         }
     }
 
+    // A string field holds printable ASCII alone, which binary_sv2 checks
+    // on the way out; the decoder's side is with the session's other
+    // refusals, in codec.rs.
+    #[test]
+    fn a_string_that_is_not_printable_ascii_does_not_encode() {
+        for bad in [&[0x7fu8][..], &[0x1f], "é".as_bytes()] {
+            let mut m = setup_connection(0);
+            m.u.setup_connection.vendor = bytes(bad);
+            assert_eq!(unsafe { super::frame(&m) }.err(), Some(SV2_FFI_ERR_INVALID));
+        }
+    }
+
     // binary_sv2 refuses to serialize a hash rate that is negative or not
     // finite, so the encoder has no frame for one.  The decoder hands over
     // whatever a peer sent: the channel is what refuses it.

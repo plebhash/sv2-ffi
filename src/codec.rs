@@ -400,9 +400,10 @@ pub unsafe extern "C" fn sv2_ffi_noise_is_transport(n: *const Sv2FfiNoise) -> bo
 }
 
 /// The number of bytes `sv2_ffi_noise_encode()` writes for `m`, or
-/// `SV2_FFI_ERR_INVALID` for a record it refuses.  The record is
-/// serialized to tell, so a caller whose buffer is large enough for any
-/// message it sends can skip this and handle `SV2_FFI_ERR_OVERFLOW`.
+/// `SV2_FFI_ERR_INVALID` for a record it refuses, for the reasons given
+/// there.  The record is serialized to tell, so a caller whose buffer is
+/// large enough for any message it sends can skip this and handle
+/// `SV2_FFI_ERR_OVERFLOW`.
 ///
 /// # Safety
 /// `m` must point at a record whose byte fields are readable.
@@ -423,8 +424,12 @@ pub unsafe extern "C" fn sv2_ffi_noise_encoded_size(m: *const Sv2FfiMessage) -> 
 /// 65519 bytes, each with its own tag.  Returns the bytes written,
 /// `SV2_FFI_ERR_OVERFLOW` when `cap` is below `sv2_ffi_noise_encoded_size()`,
 /// or `SV2_FFI_ERR_INVALID` for a field out of range (a `nominal_hash_rate`
-/// that is negative or not finite among them) or a `msg_type` this API has
-/// no record for.  None of these touch the session; a failure of the
+/// that is negative or not finite, or a string field with a byte that is
+/// not printable ASCII, 0x20 to 0x7E, among them) or a `msg_type` this API
+/// has no record for.  The string fields are `endpoint_host`, `vendor`,
+/// `hardware_version`, `firmware`, `device_id`, `new_host`,
+/// `user_identity`, `reason_code` and every `error_code`; the other byte
+/// fields take any byte.  None of these touch the session; a failure of the
 /// encryption itself ends it.  Byte fields of `m` are read only during the
 /// call.
 ///
@@ -486,7 +491,8 @@ pub unsafe extern "C" fn sv2_ffi_noise_encode(
 ///   `SV2_FFI_ERR_UNKNOWN_EXTENSION` is a frame of an extension the crates
 ///   do not know, which a device ignores and a proxy forwards when its
 ///   channel_msg bit is set.  The others are a frame that does not decode:
-///   a channel_msg bit that is not the one of the message type is
+///   a string field with a byte that is not printable ASCII, or a
+///   channel_msg bit that is not the one of the message type, are
 ///   `SV2_FFI_ERR_INVALID`.  The session goes on with the next frame.
 /// - `SV2_FFI_ERR_INVALID` for a NULL `n` or `out`, or a NULL `input_buf`
 ///   with `in_len` above 0, and `SV2_FFI_ERR_STATE` before the handshake is
@@ -737,12 +743,33 @@ mod tests {
     fn an_undecodable_frame_does_not_end_the_session() {
         let (i, r) = pair();
         let mut back = empty();
-        // an unknown message type, an unknown extension, and a SetTarget
+        let open = Sv2FfiMessage {
+            msg_type: SV2_FFI_MSG_OPEN_STANDARD_MINING_CHANNEL,
+            u: Sv2FfiMessageUnion {
+                open_standard_mining_channel: Sv2FfiOpenStandardMiningChannel {
+                    request_id: 1,
+                    user_identity: Sv2FfiBytes::from_slice(b"worker"),
+                    nominal_hash_rate: 1.0e12,
+                    max_target: [0xff; 32],
+                },
+            },
+        };
+        let plain = unsafe { messages::frame(&open) }.unwrap();
+        // a string with a byte that is not printable ASCII
+        let mut not_ascii = plain.to_vec();
+        let at = not_ascii.windows(6).position(|w| w == b"worker").unwrap();
+        not_ascii[at] = 0x7f;
+        // the channel_msg bit set on a message that is not a channel's
+        let mut wrong_bit = plain.to_vec();
+        wrong_bit[1] |= 0x80;
+        // with an unknown message type, an unknown extension and a SetTarget
         // cut short
         for (frame, code) in [
             (vec![0, 0, 0x7f, 1, 0, 0, 9], SV2_FFI_ERR_UNSUPPORTED),
             (vec![5, 0, 0, 1, 0, 0, 9], SV2_FFI_ERR_UNKNOWN_EXTENSION),
             (vec![0, 0x80, 0x21, 4, 0, 0, 1, 0, 0, 0], SV2_FFI_ERR_TRUNCATED),
+            (not_ascii, SV2_FFI_ERR_INVALID),
+            (wrong_bit, SV2_FFI_ERR_INVALID),
         ] {
             let wire = send_raw(i, &frame);
             assert_eq!(receive(r, &wire, 3, &mut back), (code, wire.len()));

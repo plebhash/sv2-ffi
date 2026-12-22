@@ -49,6 +49,9 @@ pub const SV2_FFI_SHARE_BLOCK: i32 = 2;
 pub const SV2_FFI_PAST_PREV_HASHES: usize = 3;
 // cbindgen only sees literals, so tie it to the crate
 const _: () = assert!(SV2_FFI_PAST_PREV_HASHES == channels_sv2::PAST_PREV_HASHES);
+// the doc of sv2_ffi_client_extended_channel_on_set_new_prev_hash() states
+// the first number, and tests/capi_test.c fills a channel up to both
+const _: () = assert!(channels_sv2::client::MAX_SEEN_SHARES == 4096 && channels_sv2::MIN_SEEN_SHARES_CAP == 4096);
 
 /// `max_target` is zero: "max-target-out-of-range"
 pub const SV2_FFI_ERR_CH_MAX_TARGET: i32 = -20;
@@ -88,14 +91,19 @@ pub const SV2_FFI_ERR_SHARE_VERSION: i32 = -34;
 /// A rolled bit outside the general-purpose ones:
 /// "invalid-non-rollable-version-bit"
 pub const SV2_FFI_ERR_SHARE_VERSION_BIT: i32 = -35;
-/// The hash was accepted before under this chain tip: "duplicate-share"
+/// The hash was accepted before under this chain tip, an earlier visit to
+/// it included while the channel still remembers that tip
+/// (`SV2_FFI_PAST_PREV_HASHES`); a client channel can forget it sooner, see
+/// `sv2_ffi_client_extended_channel_on_set_new_prev_hash()`:
+/// "duplicate-share"
 pub const SV2_FFI_ERR_SHARE_DUPLICATE: i32 = -36;
 /// The extranonce is not the channel's rollable size: "bad-extranonce-size"
 pub const SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE: i32 = -37;
 /// The channel has no chain tip yet, so no job can be active
 pub const SV2_FFI_ERR_SHARE_NO_CHAIN_TIP: i32 = -38;
-/// The accepted-share set is full for this chain tip: forgetting a hash
-/// would let a share be credited twice, so the channel has to be closed
+/// The accepted-share set is full.  It holds the hashes of this chain tip
+/// and of the `SV2_FFI_PAST_PREV_HASHES` left before it, together: forgetting
+/// one would let a share be credited twice, so the channel has to be closed
 pub const SV2_FFI_ERR_SHARE_BUDGET: i32 = -39;
 
 /// What OpenStandardMiningChannel or OpenExtendedMiningChannel asked for,
@@ -109,7 +117,8 @@ pub const SV2_FFI_ERR_SHARE_BUDGET: i32 = -39;
 pub struct Sv2FfiChannelOpen {
     /// The server's id for the channel
     pub channel_id: u32,
-    /// `user_identity` as sent; UTF-8
+    /// `user_identity` as sent; UTF-8, and printable ASCII alone when it
+    /// comes from a decoded message
     pub user_identity: Sv2FfiBytes,
     /// `nominal_hash_rate` as sent; zero gives `max_target`
     pub nominal_hash_rate: f32,
