@@ -146,6 +146,11 @@
 // A share that passes and meets the network target
 #define SV2_FFI_SHARE_BLOCK 2
 
+// The chain tips a channel has left whose accepted shares it still
+// remembers for the duplicate check, on top of the current one.  An
+// allocator tracks as many, for all its channels together.
+#define SV2_FFI_PAST_PREV_HASHES 3
+
 // `max_target` is zero: "max-target-out-of-range"
 #define SV2_FFI_ERR_CH_MAX_TARGET -20
 
@@ -495,8 +500,12 @@ typedef struct Sv2FfiChannelOpen {
   // Extended channels: the rollable bytes asked for
   // (`min_extranonce_size`); at most what the allocator leaves
   uint16_t min_extranonce_size;
-  // How many accepted shares one SubmitShares.Success acknowledges, at
-  // least 1: with 0 the crate never asks for an acknowledgement
+  // How many accepted shares one SubmitShares.Success acknowledges.
+  // With 0 no accepted share ever fills a batch, and the shares are
+  // acknowledged only when the server closes one
+  // (`_close_partial_share_batch()`) or a block is found;
+  // `should_acknowledge` is then true only while no share has been
+  // accepted, when there is nothing to acknowledge
   uint32_t share_batch_size;
   // The share rate the server's vardiff aims at, positive and finite.
   // The crate derives the channel's first target from it and the
@@ -1022,12 +1031,26 @@ int32_t sv2_ffi_client_group_channel_channel_ids(const struct Sv2FfiClientGroupC
                                                  uint32_t *needed);
 
 // The group's full extranonce size (>= 0), `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`
-// before any channel has been added, or `SV2_FFI_ERR_INVALID` if `ch` is
-// NULL.
+// until the first channel is added or
+// `sv2_ffi_client_group_channel_set_full_extranonce_size()` is called,
+// `SV2_FFI_ERR_OVERFLOW` for a size that was set above what this function
+// can return, or `SV2_FFI_ERR_INVALID` if `ch` is NULL.
 //
 // # Safety
 // `ch` must be a live group channel.
 int32_t sv2_ffi_client_group_channel_full_extranonce_size(const struct Sv2FfiClientGroupChannel *ch);
+
+// Set the group's full extranonce size, after the upstream changed it by
+// sending the group's channels a SetExtranoncePrefix with a prefix of
+// another length.  It is the size the group's next jobs are for, and the
+// one `sv2_ffi_client_group_channel_add_channel_id()` checks a joining
+// channel against.  The member channels and the jobs already received are
+// kept; those jobs were sent for the previous size.
+//
+// # Safety
+// `ch` must be a live group channel.
+int32_t sv2_ffi_client_group_channel_set_full_extranonce_size(struct Sv2FfiClientGroupChannel *ch,
+                                                              uint32_t full_extranonce_size);
 
 // Handle a NewExtendedMiningJob addressed to this group channel.  A
 // future job (`has_ntime_start` false) is stored in the bounded future
@@ -1303,8 +1326,9 @@ int32_t sv2_ffi_extranonce_allocator_rollable_size(const struct Sv2FfiExtranonce
 // a share on it; a repeated one changes nothing.  The prefix of a freed
 // channel is handed out again only once the allocator no longer tracks any
 // `prev_hash` it was tracking when the channel was freed, and it tracks the
-// current one and the 3 left before it.  A prefix dropped before the first
-// call counts as dropped under the first `prev_hash`.  Returning to a
+// current one and the `SV2_FFI_PAST_PREV_HASHES` left before it.  A prefix
+// dropped before the first call counts as dropped under the first
+// `prev_hash`.  Returning to a
 // tracked `prev_hash` does not make room for another one, so the prefixes
 // dropped under two that keep replacing each other stay reserved.  Until
 // it is released a prefix counts against `max_channels`: an allocator that
@@ -1313,7 +1337,8 @@ int32_t sv2_ffi_extranonce_allocator_rollable_size(const struct Sv2FfiExtranonce
 //
 // There is one window for all the channels of the allocator, whichever
 // channel a `prev_hash` is reported for.  A `prev_hash` is forgotten once
-// more than 3 other ones were reported since it was last the one reported,
+// more than `SV2_FFI_PAST_PREV_HASHES` other ones were reported since it
+// was last the one reported,
 // even if a channel still works on it.  From then on no channel of the
 // allocator may accept a share on it, neither one that returns to it nor
 // one that is put on it for the first time: a prefix dropped under it may
@@ -1325,6 +1350,24 @@ int32_t sv2_ffi_extranonce_allocator_rollable_size(const struct Sv2FfiExtranonce
 // bytes.
 int32_t sv2_ffi_extranonce_allocator_set_prev_hash(struct Sv2FfiExtranonceAllocator *a,
                                                    const uint8_t *prev_hash);
+
+// The number of prefixes no channel holds any more that are still
+// reserved, written to `*out`: those of freed channels and of requests a
+// channel refused, which `sv2_ffi_extranonce_allocator_set_prev_hash()`
+// has not released yet.  With the channels that are open, they add up to
+// what counts against `max_channels`.
+//
+// # Safety
+// `a` must be a live allocator and `out` must be writable.
+int32_t sv2_ffi_extranonce_allocator_reserved_count(const struct Sv2FfiExtranonceAllocator *a,
+                                                    uint32_t *out);
+
+// The random bytes each prefix of this allocator carries, as given to
+// `sv2_ffi_extranonce_allocator_new()`, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `a` must be a live allocator.
+int32_t sv2_ffi_extranonce_allocator_random_len(const struct Sv2FfiExtranonceAllocator *a);
 
 // Open an extended channel with a prefix from `allocator`; the miner rolls
 // the allocator's rollable bytes (`sv2_ffi_extranonce_allocator_rollable_size()`).
@@ -1382,7 +1425,9 @@ int32_t sv2_ffi_extended_channel_set_target(struct Sv2FfiExtendedChannel *ch,
 
 // The channel's target, written to `out` (32 bytes, as on the wire): the
 // one the crate derived at open or at the last UpdateChannel, unless a
-// `sv2_ffi_extended_channel_set_target()` came after it.  It is the target
+// `sv2_ffi_extended_channel_set_target()` or a
+// `sv2_ffi_extended_channel_set_upstream_target()` put the channel at
+// another one.  It is the target
 // of OpenExtendedMiningChannel.Success, and of the SetTarget to send after
 // an UpdateChannel.
 //
@@ -1392,9 +1437,11 @@ int32_t sv2_ffi_extended_channel_target(const struct Sv2FfiExtendedChannel *ch, 
 
 // UpdateChannel: the new nominal hashrate and `max_target`.  The crate
 // derives the channel's target from them, at or below `max_target`
-// (`sv2_ffi_extended_channel_target()`), which
-// `sv2_ffi_extended_channel_set_target()` overrides; from now on a target
-// above `max_target` is refused.
+// (`sv2_ffi_extended_channel_target()`), or the easier of that and the
+// upstream target while one is set
+// (`sv2_ffi_extended_channel_set_upstream_target()`);
+// `sv2_ffi_extended_channel_set_target()` overrides it.  From now on a
+// target above `max_target` is refused.
 //
 // # Safety
 // `ch` must be a live channel and `max_target` must point at 32 readable
@@ -1491,6 +1538,50 @@ int32_t sv2_ffi_extended_channel_validate_share(struct Sv2FfiExtendedChannel *ch
 // `ch` must be a live channel and `out` must be writable.
 int32_t sv2_ffi_extended_channel_share_accounting(const struct Sv2FfiExtendedChannel *ch,
                                                   struct Sv2FfiShareAccounting *out);
+
+// The target for the channel's nominal hashrate at its expected share
+// rate, at or below `max_target`, written to `out` (32 bytes, as on the
+// wire): the one the crate derived at open or at the last UpdateChannel.
+// It is the channel's target unless `sv2_ffi_extended_channel_set_target()`
+// or `sv2_ffi_extended_channel_set_upstream_target()` put the channel at
+// another one.
+//
+// # Safety
+// `ch` must be a live channel and `out` must point at 32 writable bytes.
+int32_t sv2_ffi_extended_channel_hashrate_target(const struct Sv2FfiExtendedChannel *ch,
+                                                 uint8_t *out);
+
+// For a proxy: set the target of the upstream channel this channel's
+// shares are forwarded to (32 bytes, as on the wire), or clear it with a
+// NULL `target`.  While it is set, the channel's target is the easier of
+// its hashrate target (`sv2_ffi_extended_channel_hashrate_target()`) and
+// the upstream one, still at or below `max_target`, and an UpdateChannel
+// keeps applying it; a later `sv2_ffi_extended_channel_set_target()`
+// overrides it until the next UpdateChannel or call of this function.  As
+// for `sv2_ffi_extended_channel_set_target()`, a job that already takes
+// shares keeps its own target, and a future job takes the channel's when
+// it is activated.  `*changed` (when not NULL) says whether the channel's
+// target changed.
+//
+// # Safety
+// `ch` must be a live channel, `target` must be NULL or point at 32
+// readable bytes, and `changed` must be NULL or writable.
+int32_t sv2_ffi_extended_channel_set_upstream_target(struct Sv2FfiExtendedChannel *ch,
+                                                     const uint8_t *target,
+                                                     bool *changed);
+
+// Close the current batch of accepted shares before it is full, to
+// acknowledge shares on time whatever the batch holds; when to do so is
+// the caller's, the crate keeps no clock.  Returns 1 when the batch holds
+// accepted shares no SubmitShares.Success has reported yet: send one, from
+// `sv2_ffi_extended_channel_share_accounting()` as for a full batch.
+// Returns 0 when there is nothing to send: the batch is empty, it was
+// closed already, or it is full (`should_acknowledge`).  Either way the
+// next accepted share starts a fresh batch.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_extended_channel_close_partial_share_batch(struct Sv2FfiExtendedChannel *ch);
 
 // Open a standard channel with a prefix from `allocator`: the whole
 // extranonce, with the rollable part zero.  The channel's target is the
@@ -1603,6 +1694,28 @@ int32_t sv2_ffi_standard_channel_validate_share(struct Sv2FfiStandardChannel *ch
 // `ch` must be a live channel and `out` must be writable.
 int32_t sv2_ffi_standard_channel_share_accounting(const struct Sv2FfiStandardChannel *ch,
                                                   struct Sv2FfiShareAccounting *out);
+
+// As `sv2_ffi_extended_channel_hashrate_target()`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must point at 32 writable bytes.
+int32_t sv2_ffi_standard_channel_hashrate_target(const struct Sv2FfiStandardChannel *ch,
+                                                 uint8_t *out);
+
+// As `sv2_ffi_extended_channel_set_upstream_target()`.
+//
+// # Safety
+// `ch` must be a live channel, `target` must be NULL or point at 32
+// readable bytes, and `changed` must be NULL or writable.
+int32_t sv2_ffi_standard_channel_set_upstream_target(struct Sv2FfiStandardChannel *ch,
+                                                     const uint8_t *target,
+                                                     bool *changed);
+
+// As `sv2_ffi_extended_channel_close_partial_share_batch()`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_standard_channel_close_partial_share_batch(struct Sv2FfiStandardChannel *ch);
 
 // Create a responder that presents the static key `static_sk` (32 bytes)
 // and `certificate` (`SV2_FFI_CERTIFICATE_SIZE` bytes, from

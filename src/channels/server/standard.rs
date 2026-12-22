@@ -339,3 +339,69 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_share_accounting(
         })())
     })
 }
+
+/// As `sv2_ffi_extended_channel_hashrate_target()`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must point at 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_hashrate_target(
+    ch: *const Sv2FfiStandardChannel,
+    out: *mut u8,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, output(out, 32)?) };
+            out.copy_from_slice(&ch.inner.get_hashrate_target().to_le_bytes());
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// As `sv2_ffi_extended_channel_set_upstream_target()`.
+///
+/// # Safety
+/// `ch` must be a live channel, `target` must be NULL or point at 32
+/// readable bytes, and `changed` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_set_upstream_target(
+    ch: *mut Sv2FfiStandardChannel,
+    target: *const u8,
+    changed: *mut bool,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj_mut(ch)? };
+            let target = if target.is_null() {
+                None
+            } else {
+                // SAFETY: forwarded to the caller
+                Some(unsafe { le_target(target)? })
+            };
+            let did = ch.inner.set_upstream_target(target);
+            if !changed.is_null() {
+                // SAFETY: forwarded to the caller.  Written without being
+                // read: the caller's bool need not hold a value yet.
+                unsafe { changed.write(did) };
+            }
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// As `sv2_ffi_extended_channel_close_partial_share_batch()`.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_close_partial_share_batch(ch: *mut Sv2FfiStandardChannel) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj_mut(ch)? };
+            Ok(ch.inner.close_partial_share_batch() as i32)
+        })())
+    })
+}

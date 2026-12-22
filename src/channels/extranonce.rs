@@ -115,8 +115,9 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_rollable_size(a: *const Sv
 /// a share on it; a repeated one changes nothing.  The prefix of a freed
 /// channel is handed out again only once the allocator no longer tracks any
 /// `prev_hash` it was tracking when the channel was freed, and it tracks the
-/// current one and the 3 left before it.  A prefix dropped before the first
-/// call counts as dropped under the first `prev_hash`.  Returning to a
+/// current one and the `SV2_FFI_PAST_PREV_HASHES` left before it.  A prefix
+/// dropped before the first call counts as dropped under the first
+/// `prev_hash`.  Returning to a
 /// tracked `prev_hash` does not make room for another one, so the prefixes
 /// dropped under two that keep replacing each other stay reserved.  Until
 /// it is released a prefix counts against `max_channels`: an allocator that
@@ -125,7 +126,8 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_rollable_size(a: *const Sv
 ///
 /// There is one window for all the channels of the allocator, whichever
 /// channel a `prev_hash` is reported for.  A `prev_hash` is forgotten once
-/// more than 3 other ones were reported since it was last the one reported,
+/// more than `SV2_FFI_PAST_PREV_HASHES` other ones were reported since it
+/// was last the one reported,
 /// even if a channel still works on it.  From then on no channel of the
 /// allocator may accept a share on it, neither one that returns to it nor
 /// one that is put on it for the first time: a prefix dropped under it may
@@ -151,5 +153,41 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_set_prev_hash(
     })
 }
 
-// the doc of sv2_ffi_extranonce_allocator_set_prev_hash() states the number
-const _: () = assert!(channels_sv2::PAST_PREV_HASHES == 3);
+/// The number of prefixes no channel holds any more that are still
+/// reserved, written to `*out`: those of freed channels and of requests a
+/// channel refused, which `sv2_ffi_extranonce_allocator_set_prev_hash()`
+/// has not released yet.  With the channels that are open, they add up to
+/// what counts against `max_channels`.
+///
+/// # Safety
+/// `a` must be a live allocator and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_reserved_count(
+    a: *const Sv2FfiExtranonceAllocator,
+    out: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (a, out) = unsafe { (obj(a)?, obj_mut(out)?) };
+            *out = a.inner.reserved_count();
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The random bytes each prefix of this allocator carries, as given to
+/// `sv2_ffi_extranonce_allocator_new()`, or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `a` must be a live allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_random_len(a: *const Sv2FfiExtranonceAllocator) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        // SAFETY: forwarded to the caller
+        match unsafe { obj(a) } {
+            Ok(a) => a.inner.random_len() as i32,
+            Err(_) => SV2_FFI_ERR_INVALID,
+        }
+    })
+}

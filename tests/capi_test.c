@@ -565,6 +565,7 @@ static void test_channels(void) {
 	uint32_t job_id = 0, coinbase_len = 99;
 	size_t block_len = sizeof(cb_prefix) + 4 + sizeof(extranonce) + sizeof(cb_suffix);
 	int32_t status = 99, r = 0;
+	bool changed = false;
 
 	memset(easy, 0xff, sizeof(easy));
 	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
@@ -683,6 +684,28 @@ static void test_channels(void) {
 	CHECK_EQ(acc.shares_rejected, 3);
 	CHECK_EQ(sv2_ffi_extended_channel_share_accounting(ch, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extended_channel_share_accounting(NULL, &acc), SV2_FFI_ERR_INVALID);
+	// a batch of one is full, never partial
+	CHECK_EQ(sv2_ffi_extended_channel_close_partial_share_batch(ch), 0);
+	CHECK_EQ(sv2_ffi_extended_channel_close_partial_share_batch(NULL), SV2_FFI_ERR_INVALID);
+	// an upstream target no harder than max_target is the channel's, until
+	// it is cleared
+	CHECK_EQ(sv2_ffi_extended_channel_hashrate_target(ch, derived), SV2_FFI_OK);
+	CHECK(memcmp(derived, easy, 32) != 0);
+	changed = true;
+	CHECK_EQ(sv2_ffi_extended_channel_set_upstream_target(ch, easy, &changed), SV2_FFI_OK);
+	// the channel was put there by hand already
+	CHECK(!changed);
+	CHECK_EQ(sv2_ffi_extended_channel_target(ch, target), SV2_FFI_OK);
+	CHECK(memcmp(target, easy, 32) == 0);
+	CHECK_EQ(sv2_ffi_extended_channel_set_upstream_target(ch, NULL, &changed), SV2_FFI_OK);
+	CHECK(changed);
+	CHECK_EQ(sv2_ffi_extended_channel_target(ch, target), SV2_FFI_OK);
+	CHECK(memcmp(target, derived, 32) == 0);
+	CHECK_EQ(sv2_ffi_extended_channel_set_upstream_target(ch, NULL, NULL), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_set_upstream_target(NULL, easy, &changed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_hashrate_target(ch, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_hashrate_target(NULL, derived), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_set_target(ch, easy), SV2_FFI_OK);
 
 	// a block, under a tip whose nbits about one hash in two meets
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ch, &job, &job_id), SV2_FFI_OK);
@@ -736,6 +759,7 @@ static void test_freed_prefix_stays_reserved(void) {
 	struct Sv2FfiStandardChannel *std;
 	Sv2FfiChannelOpen o;
 	int32_t status = 99;
+	uint32_t reserved = 99;
 	int i;
 
 	memset(easy, 0xff, sizeof(easy));
@@ -760,16 +784,27 @@ static void test_freed_prefix_stays_reserved(void) {
 	ch = sv2_ffi_extended_channel_new(a, &o, &status);
 	CHECK(ch != NULL);
 	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ch, first, sizeof(first)), 5);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_random_len(a), 2);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_random_len(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &reserved), SV2_FFI_OK);
+	CHECK_EQ(reserved, 0);
 	sv2_ffi_extended_channel_free(ch);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &reserved), SV2_FFI_OK);
+	CHECK_EQ(reserved, 1);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(NULL, &reserved), SV2_FFI_ERR_INVALID);
 
-	// under the same tip, and under the three that follow it
-	for (i = 0; i < 4; i++) {
+	// under the same tip, and under the SV2_FFI_PAST_PREV_HASHES that
+	// follow it
+	for (i = 0; i < SV2_FFI_PAST_PREV_HASHES + 1; i++) {
 		CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
 		CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
 		tip[0]++;
 		CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
 	}
 	// the first tip is forgotten: the index is free again
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &reserved), SV2_FFI_OK);
+	CHECK_EQ(reserved, 0);
 	ch = sv2_ffi_extended_channel_new(a, &o, &status);
 	CHECK(ch != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
@@ -791,7 +826,7 @@ static void test_freed_prefix_stays_reserved(void) {
 	std = sv2_ffi_standard_channel_new(a, &o, &status);
 	CHECK(std != NULL);
 	sv2_ffi_standard_channel_free(std);
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < SV2_FFI_PAST_PREV_HASHES + 1; i++) {
 		CHECK(sv2_ffi_standard_channel_new(a, &o, &status) == NULL);
 		CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
 		tip[0]++;
@@ -833,6 +868,100 @@ static void test_freed_prefix_stays_reserved(void) {
 	o.expected_shares_per_minute = 8.0f;
 	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &reserved), SV2_FFI_OK);
+	CHECK_EQ(reserved, 2);
+	sv2_ffi_extranonce_allocator_free(a);
+}
+
+// A server that acknowledges on its own clock opens its channels with a
+// batch size of 0, and closes the batch when it is time.
+static void test_partial_share_batch(void) {
+	static const uint8_t local[2] = {0xaa, 0xbb};
+	uint8_t easy[32], zero[32] = {0}, hash[32], root[32], extranonce[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+	struct Sv2FfiExtranonceAllocator *a;
+	struct Sv2FfiExtendedChannel *ext;
+	struct Sv2FfiStandardChannel *std;
+	Sv2FfiChannelOpen o;
+	Sv2FfiPrebuiltJob job;
+	Sv2FfiSubmitSharesExtended es;
+	Sv2FfiSubmitSharesStandard ss;
+	Sv2FfiShareAccounting acc;
+	uint32_t job_id = 0;
+	int32_t status = 99;
+	bool changed;
+
+	memset(easy, 0xff, sizeof(easy));
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 7;
+	o.user_identity = bytes("worker", 6);
+	o.nominal_hash_rate = 1.0e6f;
+	o.max_target = easy;
+	o.min_extranonce_size = 8;
+	o.share_batch_size = 0;
+	o.expected_shares_per_minute = 8.0f;
+	ext = sv2_ffi_extended_channel_new(a, &o, &status);
+	o.channel_id = 9;
+	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	CHECK(a != NULL && ext != NULL && std != NULL);
+	if (!a || !ext || !std) return;
+	// `changed` is written, whatever it held
+	memset(&changed, 0xcc, sizeof(changed));
+	CHECK_EQ(sv2_ffi_extended_channel_set_upstream_target(ext, easy, &changed), SV2_FFI_OK);
+	CHECK(changed == true);
+	memset(&changed, 0xcc, sizeof(changed));
+	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_target(std, easy, &changed), SV2_FFI_OK);
+	CHECK(changed == true);
+
+	memset(&job, 0, sizeof(job));
+	job.version = 0x20000000;
+	job.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	job.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	job.merkle_path = bytes(NULL, 0);
+
+	// the allocator is told of a tip before a channel is put on it
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, zero), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &job, &job_id), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_activate_job(ext, job_id, zero, 0x1d00ffff, 1700000000), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_close_partial_share_batch(ext), 0);
+	// with a batch size of 0 the flag is the crate's "0 accepted of 0": it
+	// is only read after a share was accepted
+	CHECK_EQ(sv2_ffi_extended_channel_share_accounting(ext, &acc), SV2_FFI_OK);
+	CHECK(acc.should_acknowledge);
+	CHECK_EQ(acc.last_batch_accepted, 0);
+	memset(&es, 0, sizeof(es));
+	es.channel_id = 7;
+	es.sequence_number = 1;
+	es.job_id = job_id;
+	es.nonce = 42;
+	es.ntime = 1700000001;
+	es.version = 0x20000000;
+	es.extranonce = bytes(extranonce, sizeof(extranonce));
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &es, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_extended_channel_share_accounting(ext, &acc), SV2_FFI_OK);
+	CHECK(!acc.should_acknowledge);
+	CHECK_EQ(acc.last_batch_accepted, 1);
+	// one share waits for its SubmitShares.Success: once
+	CHECK_EQ(sv2_ffi_extended_channel_close_partial_share_batch(ext), 1);
+	CHECK_EQ(sv2_ffi_extended_channel_close_partial_share_batch(ext), 0);
+
+	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &job, &job_id, root), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_activate_job(std, job_id, zero, 0x1d00ffff, 1700000000), SV2_FFI_OK);
+	memset(&ss, 0, sizeof(ss));
+	ss.channel_id = 9;
+	ss.sequence_number = 1;
+	ss.job_id = job_id;
+	ss.nonce = 1;
+	ss.ntime = 1700000001;
+	ss.version = 0x20000000;
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &ss, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_standard_channel_share_accounting(std, &acc), SV2_FFI_OK);
+	CHECK(!acc.should_acknowledge);
+	CHECK_EQ(sv2_ffi_standard_channel_close_partial_share_batch(std), 1);
+	CHECK_EQ(sv2_ffi_standard_channel_close_partial_share_batch(std), 0);
+
+	sv2_ffi_extended_channel_free(ext);
+	sv2_ffi_standard_channel_free(std);
 	sv2_ffi_extranonce_allocator_free(a);
 }
 
@@ -953,6 +1082,14 @@ static void test_standard_channel(void) {
 	CHECK_EQ(sv2_ffi_standard_channel_share_accounting(ch, &acc), SV2_FFI_OK);
 	CHECK_EQ(acc.shares_rejected, 2);
 	CHECK_EQ(sv2_ffi_standard_channel_share_accounting(ch, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_close_partial_share_batch(ch), 0);
+	CHECK_EQ(sv2_ffi_standard_channel_close_partial_share_batch(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_hashrate_target(ch, derived), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_hashrate_target(ch, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_hashrate_target(NULL, derived), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_target(ch, easy, NULL), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_target(ch, NULL, NULL), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_target(NULL, easy, NULL), SV2_FFI_ERR_INVALID);
 
 	sv2_ffi_standard_channel_free(ch);
 	sv2_ffi_standard_channel_free(NULL);
@@ -1411,6 +1548,17 @@ static void test_client_group_channel(void) {
 	CHECK_EQ(gid, 42);
 	CHECK_EQ(sv2_ffi_client_group_channel_full_extranonce_size(NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_client_group_channel_full_extranonce_size(grp), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	// a size can be set on a group that has no channel yet, and one the
+	// getter cannot return is reported as such
+	{
+		struct Sv2FfiClientGroupChannel *fresh = sv2_ffi_client_group_channel_new(1);
+		CHECK(fresh != NULL);
+		CHECK_EQ(sv2_ffi_client_group_channel_set_full_extranonce_size(fresh, 12), SV2_FFI_OK);
+		CHECK_EQ(sv2_ffi_client_group_channel_full_extranonce_size(fresh), 12);
+		CHECK_EQ(sv2_ffi_client_group_channel_set_full_extranonce_size(fresh, 0x80000000u), SV2_FFI_OK);
+		CHECK_EQ(sv2_ffi_client_group_channel_full_extranonce_size(fresh), SV2_FFI_ERR_OVERFLOW);
+		sv2_ffi_client_group_channel_free(fresh);
+	}
 	CHECK(!sv2_ffi_client_group_channel_has_channel_id(NULL, 10));
 	CHECK(!sv2_ffi_client_group_channel_has_channel_id(grp, 10));
 	CHECK_EQ(sv2_ffi_client_group_channel_channel_ids(grp, NULL, 0, &count), SV2_FFI_OK);
@@ -1431,6 +1579,13 @@ static void test_client_group_channel(void) {
 	CHECK_EQ(sv2_ffi_client_group_channel_add_channel_id(grp, 11, 12), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_client_group_channel_add_channel_id(grp, 12, 16), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
 	CHECK_EQ(sv2_ffi_client_group_channel_full_extranonce_size(grp), 12);
+	// the upstream changed the size: the members stay, and a channel joins
+	// with the new one
+	CHECK_EQ(sv2_ffi_client_group_channel_set_full_extranonce_size(NULL, 16), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_group_channel_set_full_extranonce_size(grp, 16), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_group_channel_full_extranonce_size(grp), 16);
+	CHECK_EQ(sv2_ffi_client_group_channel_add_channel_id(grp, 12, 12), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK_EQ(sv2_ffi_client_group_channel_set_full_extranonce_size(grp, 12), SV2_FFI_OK);
 	CHECK(sv2_ffi_client_group_channel_has_channel_id(grp, 10));
 	CHECK(sv2_ffi_client_group_channel_has_channel_id(grp, 11));
 	CHECK(!sv2_ffi_client_group_channel_has_channel_id(grp, 12));
@@ -1576,6 +1731,7 @@ int main(void) {
 	test_transport_and_messages();
 	test_channels();
 	test_freed_prefix_stays_reserved();
+	test_partial_share_batch();
 	test_standard_channel();
 	test_client_extended_channel();
 	test_client_standard_channel();

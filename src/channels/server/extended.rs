@@ -178,7 +178,9 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_set_target(ch: *mut Sv2FfiExte
 
 /// The channel's target, written to `out` (32 bytes, as on the wire): the
 /// one the crate derived at open or at the last UpdateChannel, unless a
-/// `sv2_ffi_extended_channel_set_target()` came after it.  It is the target
+/// `sv2_ffi_extended_channel_set_target()` or a
+/// `sv2_ffi_extended_channel_set_upstream_target()` put the channel at
+/// another one.  It is the target
 /// of OpenExtendedMiningChannel.Success, and of the SetTarget to send after
 /// an UpdateChannel.
 ///
@@ -198,9 +200,11 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_target(ch: *const Sv2FfiExtend
 
 /// UpdateChannel: the new nominal hashrate and `max_target`.  The crate
 /// derives the channel's target from them, at or below `max_target`
-/// (`sv2_ffi_extended_channel_target()`), which
-/// `sv2_ffi_extended_channel_set_target()` overrides; from now on a target
-/// above `max_target` is refused.
+/// (`sv2_ffi_extended_channel_target()`), or the easier of that and the
+/// upstream target while one is set
+/// (`sv2_ffi_extended_channel_set_upstream_target()`);
+/// `sv2_ffi_extended_channel_set_target()` overrides it.  From now on a
+/// target above `max_target` is refused.
 ///
 /// # Safety
 /// `ch` must be a live channel and `max_target` must point at 32 readable
@@ -392,6 +396,94 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_share_accounting(
             let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
             *out = accounting(ch.inner.get_share_accounting());
             Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The target for the channel's nominal hashrate at its expected share
+/// rate, at or below `max_target`, written to `out` (32 bytes, as on the
+/// wire): the one the crate derived at open or at the last UpdateChannel.
+/// It is the channel's target unless `sv2_ffi_extended_channel_set_target()`
+/// or `sv2_ffi_extended_channel_set_upstream_target()` put the channel at
+/// another one.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must point at 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extended_channel_hashrate_target(
+    ch: *const Sv2FfiExtendedChannel,
+    out: *mut u8,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, output(out, 32)?) };
+            out.copy_from_slice(&ch.inner.get_hashrate_target().to_le_bytes());
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// For a proxy: set the target of the upstream channel this channel's
+/// shares are forwarded to (32 bytes, as on the wire), or clear it with a
+/// NULL `target`.  While it is set, the channel's target is the easier of
+/// its hashrate target (`sv2_ffi_extended_channel_hashrate_target()`) and
+/// the upstream one, still at or below `max_target`, and an UpdateChannel
+/// keeps applying it; a later `sv2_ffi_extended_channel_set_target()`
+/// overrides it until the next UpdateChannel or call of this function.  As
+/// for `sv2_ffi_extended_channel_set_target()`, a job that already takes
+/// shares keeps its own target, and a future job takes the channel's when
+/// it is activated.  `*changed` (when not NULL) says whether the channel's
+/// target changed.
+///
+/// # Safety
+/// `ch` must be a live channel, `target` must be NULL or point at 32
+/// readable bytes, and `changed` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extended_channel_set_upstream_target(
+    ch: *mut Sv2FfiExtendedChannel,
+    target: *const u8,
+    changed: *mut bool,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj_mut(ch)? };
+            let target = if target.is_null() {
+                None
+            } else {
+                // SAFETY: forwarded to the caller
+                Some(unsafe { le_target(target)? })
+            };
+            let did = ch.inner.set_upstream_target(target);
+            if !changed.is_null() {
+                // SAFETY: forwarded to the caller.  Written without being
+                // read: the caller's bool need not hold a value yet.
+                unsafe { changed.write(did) };
+            }
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// Close the current batch of accepted shares before it is full, to
+/// acknowledge shares on time whatever the batch holds; when to do so is
+/// the caller's, the crate keeps no clock.  Returns 1 when the batch holds
+/// accepted shares no SubmitShares.Success has reported yet: send one, from
+/// `sv2_ffi_extended_channel_share_accounting()` as for a full batch.
+/// Returns 0 when there is nothing to send: the batch is empty, it was
+/// closed already, or it is full (`should_acknowledge`).  Either way the
+/// next accepted share starts a fresh batch.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extended_channel_close_partial_share_batch(ch: *mut Sv2FfiExtendedChannel) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj_mut(ch)? };
+            Ok(ch.inner.close_partial_share_batch() as i32)
         })())
     })
 }

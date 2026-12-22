@@ -43,6 +43,13 @@ pub const SV2_FFI_SHARE_VALID: i32 = 1;
 /// A share that passes and meets the network target
 pub const SV2_FFI_SHARE_BLOCK: i32 = 2;
 
+/// The chain tips a channel has left whose accepted shares it still
+/// remembers for the duplicate check, on top of the current one.  An
+/// allocator tracks as many, for all its channels together.
+pub const SV2_FFI_PAST_PREV_HASHES: usize = 3;
+// cbindgen only sees literals, so tie it to the crate
+const _: () = assert!(SV2_FFI_PAST_PREV_HASHES == channels_sv2::PAST_PREV_HASHES);
+
 /// `max_target` is zero: "max-target-out-of-range"
 pub const SV2_FFI_ERR_CH_MAX_TARGET: i32 = -20;
 /// The nominal hashrate gives no target: "invalid-nominal-hashrate"
@@ -111,8 +118,12 @@ pub struct Sv2FfiChannelOpen {
     /// Extended channels: the rollable bytes asked for
     /// (`min_extranonce_size`); at most what the allocator leaves
     pub min_extranonce_size: u16,
-    /// How many accepted shares one SubmitShares.Success acknowledges, at
-    /// least 1: with 0 the crate never asks for an acknowledgement
+    /// How many accepted shares one SubmitShares.Success acknowledges.
+    /// With 0 no accepted share ever fills a batch, and the shares are
+    /// acknowledged only when the server closes one
+    /// (`_close_partial_share_batch()`) or a block is found;
+    /// `should_acknowledge` is then true only while no share has been
+    /// accepted, when there is nothing to acknowledge
     pub share_batch_size: u32,
     /// The share rate the server's vardiff aims at, positive and finite.
     /// The crate derives the channel's first target from it and the
@@ -691,6 +702,120 @@ mod tests {
             );
             assert_eq!(sv2_ffi_standard_channel_set_target(ch, lower.as_ptr()), SV2_FFI_OK);
             sv2_ffi_standard_channel_free(ch);
+            sv2_ffi_extranonce_allocator_free(a);
+        }
+    }
+
+    // A batch that is not full is closed on request, once, and an upstream
+    // target moves the channel to the easier of it and the hashrate target.
+    #[test]
+    fn a_partial_batch_closes_and_an_upstream_target_applies() {
+        let easy = [0xffu8; 32];
+        let (prefix, suffix) = coinbase();
+        unsafe {
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let mut status = 99;
+            let o = Sv2FfiChannelOpen {
+                share_batch_size: 3,
+                ..open(7, &easy)
+            };
+            let ch = sv2_ffi_extended_channel_new(a, &o, &mut status);
+            assert!(!ch.is_null(), "{status}");
+            let std = sv2_ffi_standard_channel_new(a, &o, &mut status);
+            assert!(!std.is_null(), "{status}");
+
+            let (mut hashrate, mut target, mut changed) = ([0u8; 32], [0u8; 32], false);
+            assert_eq!(
+                sv2_ffi_extended_channel_hashrate_target(ch, hashrate.as_mut_ptr()),
+                SV2_FFI_OK
+            );
+            assert_eq!(sv2_ffi_extended_channel_target(ch, target.as_mut_ptr()), SV2_FFI_OK);
+            assert_eq!(hashrate, target);
+            assert_ne!(hashrate, easy);
+            assert_eq!(
+                sv2_ffi_extended_channel_set_upstream_target(ch, easy.as_ptr(), &mut changed),
+                SV2_FFI_OK
+            );
+            assert!(changed);
+            assert_eq!(sv2_ffi_extended_channel_target(ch, target.as_mut_ptr()), SV2_FFI_OK);
+            assert_eq!(target, easy);
+            // an UpdateChannel keeps applying it
+            assert_eq!(sv2_ffi_extended_channel_update(ch, 1.0e9, easy.as_ptr()), SV2_FFI_OK);
+            assert_eq!(sv2_ffi_extended_channel_target(ch, target.as_mut_ptr()), SV2_FFI_OK);
+            assert_eq!(target, easy);
+            assert_eq!(
+                sv2_ffi_extended_channel_hashrate_target(ch, hashrate.as_mut_ptr()),
+                SV2_FFI_OK
+            );
+            assert_ne!(hashrate, easy);
+            // the same one again changes nothing, and NULL takes it away
+            assert_eq!(
+                sv2_ffi_extended_channel_set_upstream_target(ch, easy.as_ptr(), &mut changed),
+                SV2_FFI_OK
+            );
+            assert!(!changed);
+            assert_eq!(
+                sv2_ffi_extended_channel_set_upstream_target(ch, core::ptr::null(), &mut changed),
+                SV2_FFI_OK
+            );
+            assert!(changed);
+            assert_eq!(sv2_ffi_extended_channel_target(ch, target.as_mut_ptr()), SV2_FFI_OK);
+            assert_eq!(target, hashrate);
+
+            assert_eq!(
+                sv2_ffi_standard_channel_hashrate_target(std, hashrate.as_mut_ptr()),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_standard_channel_set_upstream_target(std, easy.as_ptr(), null_mut()),
+                SV2_FFI_OK
+            );
+            assert_eq!(sv2_ffi_standard_channel_target(std, target.as_mut_ptr()), SV2_FFI_OK);
+            assert_eq!(target, easy);
+            assert_ne!(hashrate, easy);
+            // nothing accepted yet: nothing to acknowledge
+            assert_eq!(sv2_ffi_standard_channel_close_partial_share_batch(std), 0);
+
+            // a future job sent before an upstream target is set takes the
+            // channel's target of when it is activated
+            let mut job_id = 0;
+            assert_eq!(
+                sv2_ffi_extended_channel_prebuilt_job(ch, &job(&prefix, &suffix), &mut job_id),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_extended_channel_set_upstream_target(ch, easy.as_ptr(), &mut changed),
+                SV2_FFI_OK
+            );
+            assert!(changed);
+            assert_eq!(
+                sv2_ffi_extended_channel_activate_job(ch, job_id, [0u8; 32].as_ptr(), 0x1d00ffff, 1_700_000_000),
+                SV2_FFI_OK
+            );
+            assert_eq!(ext_job_target(ch, job_id), Ok(easy));
+            assert_eq!(sv2_ffi_extended_channel_close_partial_share_batch(ch), 0);
+            let extranonce = [1u8, 2, 3, 4, 5, 6, 7, 8];
+            let share = Sv2FfiSubmitSharesExtended {
+                channel_id: 7,
+                sequence_number: 1,
+                job_id,
+                nonce: 42,
+                ntime: 1_700_000_001,
+                version: 0x20000000,
+                extranonce: Sv2FfiBytes::from_slice(&extranonce),
+            };
+            let mut hash = [0u8; 32];
+            assert_eq!(validate_ext(ch, &share, &mut hash), SV2_FFI_SHARE_VALID);
+            let mut acc = core::mem::zeroed::<Sv2FfiShareAccounting>();
+            assert_eq!(sv2_ffi_extended_channel_share_accounting(ch, &mut acc), SV2_FFI_OK);
+            assert!(!acc.should_acknowledge);
+            assert_eq!((acc.last_batch_accepted, acc.last_share_sequence_number), (1, 1));
+            // one share of three: there is something to send, once
+            assert_eq!(sv2_ffi_extended_channel_close_partial_share_batch(ch), 1);
+            assert_eq!(sv2_ffi_extended_channel_close_partial_share_batch(ch), 0);
+
+            sv2_ffi_extended_channel_free(ch);
+            sv2_ffi_standard_channel_free(std);
             sv2_ffi_extranonce_allocator_free(a);
         }
     }
