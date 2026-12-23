@@ -53,6 +53,27 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "server_jobs"
+path = "fuzz_targets/server_jobs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_jobs"
+path = "fuzz_targets/client_jobs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utilities"
+path = "fuzz_targets/utilities.rs"
+test = false
+doc = false
+bench = false
+
 # not part of any parent workspace
 [workspace]
 members = ["."]

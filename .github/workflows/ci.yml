@@ -104,6 +104,6 @@ jobs:
       - name: Fuzz
         run: |
           cargo "+$FUZZ_NIGHTLY" fetch --locked --manifest-path fuzz/Cargo.toml
-          for t in message_decode noise_transport channel_share client_channel_share; do
+          for t in message_decode noise_transport channel_share client_channel_share server_jobs client_jobs utilities; do
             cargo "+$FUZZ_NIGHTLY" fuzz run "$t" -- -max_total_time=60 -max_len=8192
           done
