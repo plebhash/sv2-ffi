@@ -432,7 +432,8 @@ pub unsafe extern "C" fn sv2_ffi_noise_encoded_size(m: *const Sv2FfiMessage) -> 
 /// not printable ASCII, 0x20 to 0x7E, among them) or a `msg_type` this API
 /// has no record for.  The string fields are `endpoint_host`, `vendor`,
 /// `hardware_version`, `firmware`, `device_id`, `new_host`,
-/// `user_identity`, `reason_code` and every `error_code`; the other byte
+/// `user_identity`, `user_identifier`, `reason_code` and every
+/// `error_code`; the other byte
 /// fields take any byte.  None of these touch the session; a failure of the
 /// encryption itself ends it.  Byte fields of `m` are read only during the
 /// call.
@@ -487,8 +488,8 @@ pub unsafe extern "C" fn sv2_ffi_noise_encode(
 ///   `sv2_ffi_noise_is_transport()` still true: a whole frame arrived, its
 ///   last byte within the `*consumed` used, but holds no message this API
 ///   returns.  `SV2_FFI_ERR_UNSUPPORTED` is one it has no record for (an
-///   unknown type, the messages of an extension the crates know, job
-///   declaration, template distribution), which the caller may ignore.
+///   unknown type, the messages of an extension the crates know), which
+///   the caller may ignore.
 ///   `SV2_FFI_ERR_UNKNOWN_EXTENSION` is a frame of an extension the crates
 ///   do not know, which a device ignores and a proxy forwards when its
 ///   channel_msg bit is set.  The others are a frame that does not decode:

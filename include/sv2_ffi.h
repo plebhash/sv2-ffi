@@ -300,6 +300,51 @@
 // SetGroupChannel
 #define SV2_FFI_MSG_SET_GROUP_CHANNEL 37
 
+// AllocateMiningJobToken (job declaration)
+#define SV2_FFI_MSG_ALLOCATE_MINING_JOB_TOKEN 80
+
+// AllocateMiningJobToken.Success
+#define SV2_FFI_MSG_ALLOCATE_MINING_JOB_TOKEN_SUCCESS 81
+
+// ProvideMissingTransactions
+#define SV2_FFI_MSG_PROVIDE_MISSING_TRANSACTIONS 85
+
+// ProvideMissingTransactions.Success
+#define SV2_FFI_MSG_PROVIDE_MISSING_TRANSACTIONS_SUCCESS 86
+
+// DeclareMiningJob
+#define SV2_FFI_MSG_DECLARE_MINING_JOB 87
+
+// DeclareMiningJob.Success
+#define SV2_FFI_MSG_DECLARE_MINING_JOB_SUCCESS 88
+
+// DeclareMiningJob.Error
+#define SV2_FFI_MSG_DECLARE_MINING_JOB_ERROR 89
+
+// PushSolution
+#define SV2_FFI_MSG_PUSH_SOLUTION 96
+
+// CoinbaseOutputConstraints (template distribution)
+#define SV2_FFI_MSG_COINBASE_OUTPUT_CONSTRAINTS 112
+
+// NewTemplate
+#define SV2_FFI_MSG_NEW_TEMPLATE 113
+
+// SetNewPrevHash of the template distribution protocol
+#define SV2_FFI_MSG_SET_NEW_PREV_HASH_TEMPLATE 114
+
+// RequestTransactionData
+#define SV2_FFI_MSG_REQUEST_TRANSACTION_DATA 115
+
+// RequestTransactionData.Success
+#define SV2_FFI_MSG_REQUEST_TRANSACTION_DATA_SUCCESS 116
+
+// RequestTransactionData.Error
+#define SV2_FFI_MSG_REQUEST_TRANSACTION_DATA_ERROR 117
+
+// SubmitSolution
+#define SV2_FFI_MSG_SUBMIT_SOLUTION 118
+
 // One client extended channel.  Opaque to C.
 typedef struct Sv2FfiClientExtendedChannel Sv2FfiClientExtendedChannel;
 
@@ -774,6 +819,134 @@ typedef struct Sv2FfiSubmitSharesError {
 
 // The record of one message; `Sv2FfiMessage::msg_type` says which member
 // is live.
+// CoinbaseOutputConstraints (0x70)
+typedef struct Sv2FfiCoinbaseOutputConstraints {
+  uint32_t coinbase_output_max_additional_size;
+  uint16_t coinbase_output_max_additional_sigops;
+} Sv2FfiCoinbaseOutputConstraints;
+
+// NewTemplate (0x71).  `merkle_path` is `merkle_path_count` 32 byte hashes
+// back to back.
+typedef struct Sv2FfiNewTemplate {
+  uint64_t template_id;
+  bool future_template;
+  uint32_t version;
+  uint32_t coinbase_tx_version;
+  struct Sv2FfiBytes coinbase_prefix;
+  uint32_t coinbase_tx_input_sequence;
+  uint64_t coinbase_tx_value_remaining;
+  uint32_t coinbase_tx_outputs_count;
+  struct Sv2FfiBytes coinbase_tx_outputs;
+  uint32_t coinbase_tx_locktime;
+  uint8_t merkle_path_count;
+  struct Sv2FfiBytes merkle_path;
+} Sv2FfiNewTemplate;
+
+// SetNewPrevHash of the template distribution protocol (0x72)
+typedef struct Sv2FfiSetNewPrevHashTemplate {
+  uint64_t template_id;
+  uint8_t prev_hash[32];
+  uint32_t ntime_start;
+  uint32_t n_bits;
+  uint8_t target[32];
+} Sv2FfiSetNewPrevHashTemplate;
+
+// RequestTransactionData (0x73)
+typedef struct Sv2FfiRequestTransactionData {
+  uint64_t template_id;
+} Sv2FfiRequestTransactionData;
+
+// RequestTransactionData.Success (0x74).  `transaction_list` is
+// `transaction_list_count` transactions as they are on the wire, back to
+// back: each a 3 byte little endian length, then that many bytes.
+typedef struct Sv2FfiRequestTransactionDataSuccess {
+  uint64_t template_id;
+  struct Sv2FfiBytes excess_data;
+  uint16_t transaction_list_count;
+  struct Sv2FfiBytes transaction_list;
+} Sv2FfiRequestTransactionDataSuccess;
+
+// RequestTransactionData.Error (0x75)
+typedef struct Sv2FfiRequestTransactionDataError {
+  uint64_t template_id;
+  struct Sv2FfiBytes error_code;
+} Sv2FfiRequestTransactionDataError;
+
+// SubmitSolution (0x76)
+typedef struct Sv2FfiSubmitSolution {
+  uint64_t template_id;
+  uint32_t version;
+  uint32_t ntime;
+  uint32_t nonce;
+  struct Sv2FfiBytes coinbase_tx;
+} Sv2FfiSubmitSolution;
+
+// AllocateMiningJobToken (0x50)
+typedef struct Sv2FfiAllocateMiningJobToken {
+  struct Sv2FfiBytes user_identifier;
+  uint32_t request_id;
+} Sv2FfiAllocateMiningJobToken;
+
+// AllocateMiningJobToken.Success (0x51)
+typedef struct Sv2FfiAllocateMiningJobTokenSuccess {
+  uint32_t request_id;
+  struct Sv2FfiBytes mining_job_token;
+  struct Sv2FfiBytes coinbase_outputs;
+} Sv2FfiAllocateMiningJobTokenSuccess;
+
+// DeclareMiningJob (0x57).  `wtxid_list` is `wtxid_list_count` 32 byte
+// hashes back to back.
+typedef struct Sv2FfiDeclareMiningJob {
+  uint32_t request_id;
+  struct Sv2FfiBytes mining_job_token;
+  uint32_t version;
+  struct Sv2FfiBytes coinbase_tx_prefix;
+  struct Sv2FfiBytes coinbase_tx_suffix;
+  uint16_t wtxid_list_count;
+  struct Sv2FfiBytes wtxid_list;
+  struct Sv2FfiBytes excess_data;
+} Sv2FfiDeclareMiningJob;
+
+// DeclareMiningJob.Success (0x58)
+typedef struct Sv2FfiDeclareMiningJobSuccess {
+  uint32_t request_id;
+  struct Sv2FfiBytes new_mining_job_token;
+} Sv2FfiDeclareMiningJobSuccess;
+
+// DeclareMiningJob.Error (0x59)
+typedef struct Sv2FfiDeclareMiningJobError {
+  uint32_t request_id;
+  struct Sv2FfiBytes error_code;
+  struct Sv2FfiBytes error_details;
+} Sv2FfiDeclareMiningJobError;
+
+// ProvideMissingTransactions (0x55).  `unknown_tx_position_list` is
+// `unknown_tx_position_list_count` positions, 2 bytes little endian each,
+// back to back.
+typedef struct Sv2FfiProvideMissingTransactions {
+  uint32_t request_id;
+  uint16_t unknown_tx_position_list_count;
+  struct Sv2FfiBytes unknown_tx_position_list;
+} Sv2FfiProvideMissingTransactions;
+
+// ProvideMissingTransactions.Success (0x56).  `transaction_list` is as in
+// `Sv2FfiRequestTransactionDataSuccess`.
+typedef struct Sv2FfiProvideMissingTransactionsSuccess {
+  uint32_t request_id;
+  uint16_t transaction_list_count;
+  struct Sv2FfiBytes transaction_list;
+} Sv2FfiProvideMissingTransactionsSuccess;
+
+// PushSolution (0x60)
+typedef struct Sv2FfiPushSolution {
+  struct Sv2FfiBytes extranonce;
+  uint8_t prev_hash[32];
+  uint32_t nonce;
+  uint32_t ntime;
+  uint32_t nbits;
+  uint32_t version;
+} Sv2FfiPushSolution;
+
 typedef union Sv2FfiMessageUnion {
   struct Sv2FfiSetupConnection setup_connection;
   struct Sv2FfiSetupConnectionSuccess setup_connection_success;
@@ -801,6 +974,21 @@ typedef union Sv2FfiMessageUnion {
   struct Sv2FfiSubmitSharesExtended submit_shares_extended;
   struct Sv2FfiSubmitSharesSuccess submit_shares_success;
   struct Sv2FfiSubmitSharesError submit_shares_error;
+  struct Sv2FfiCoinbaseOutputConstraints coinbase_output_constraints;
+  struct Sv2FfiNewTemplate new_template;
+  struct Sv2FfiSetNewPrevHashTemplate set_new_prev_hash_template;
+  struct Sv2FfiRequestTransactionData request_transaction_data;
+  struct Sv2FfiRequestTransactionDataSuccess request_transaction_data_success;
+  struct Sv2FfiRequestTransactionDataError request_transaction_data_error;
+  struct Sv2FfiSubmitSolution submit_solution;
+  struct Sv2FfiAllocateMiningJobToken allocate_mining_job_token;
+  struct Sv2FfiAllocateMiningJobTokenSuccess allocate_mining_job_token_success;
+  struct Sv2FfiDeclareMiningJob declare_mining_job;
+  struct Sv2FfiDeclareMiningJobSuccess declare_mining_job_success;
+  struct Sv2FfiDeclareMiningJobError declare_mining_job_error;
+  struct Sv2FfiProvideMissingTransactions provide_missing_transactions;
+  struct Sv2FfiProvideMissingTransactionsSuccess provide_missing_transactions_success;
+  struct Sv2FfiPushSolution push_solution;
 } Sv2FfiMessageUnion;
 
 // One decoded message, or one to encode: the message type (one of the
@@ -1853,7 +2041,8 @@ int32_t sv2_ffi_noise_encoded_size(const struct Sv2FfiMessage *m);
 // not printable ASCII, 0x20 to 0x7E, among them) or a `msg_type` this API
 // has no record for.  The string fields are `endpoint_host`, `vendor`,
 // `hardware_version`, `firmware`, `device_id`, `new_host`,
-// `user_identity`, `reason_code` and every `error_code`; the other byte
+// `user_identity`, `user_identifier`, `reason_code` and every
+// `error_code`; the other byte
 // fields take any byte.  None of these touch the session; a failure of the
 // encryption itself ends it.  Byte fields of `m` are read only during the
 // call.
@@ -1881,8 +2070,8 @@ int32_t sv2_ffi_noise_encode(struct Sv2FfiNoise *n,
 //   `sv2_ffi_noise_is_transport()` still true: a whole frame arrived, its
 //   last byte within the `*consumed` used, but holds no message this API
 //   returns.  `SV2_FFI_ERR_UNSUPPORTED` is one it has no record for (an
-//   unknown type, the messages of an extension the crates know, job
-//   declaration, template distribution), which the caller may ignore.
+//   unknown type, the messages of an extension the crates know), which
+//   the caller may ignore.
 //   `SV2_FFI_ERR_UNKNOWN_EXTENSION` is a frame of an extension the crates
 //   do not know, which a device ignores and a proxy forwards when its
 //   channel_msg bit is set.  The others are a frame that does not decode:

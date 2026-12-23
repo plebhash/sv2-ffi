@@ -422,6 +422,48 @@ static void test_transport_and_messages(void) {
 	CHECK_EQ(consumed, 0);
 	CHECK(sv2_ffi_noise_is_transport(server));
 
+	// a template distribution message and a job declaration one, with
+	// their lists: transactions as on the wire, and 32 byte hashes
+	{
+		static const uint8_t txs[] = {3, 0, 0, 0xaa, 0xbb, 0xcc, 0, 0, 0};
+		uint8_t wtxids[64];
+
+		memset(&m, 0, sizeof(m));
+		m.msg_type = SV2_FFI_MSG_REQUEST_TRANSACTION_DATA_SUCCESS;
+		m.u.request_transaction_data_success.template_id = 7;
+		m.u.request_transaction_data_success.excess_data = bytes("x", 1);
+		m.u.request_transaction_data_success.transaction_list_count = 2;
+		m.u.request_transaction_data_success.transaction_list = bytes(txs, sizeof(txs));
+		CHECK_EQ(send_msg(server, miner, &m, 4096, 0, &back), SV2_FFI_OK);
+		CHECK_EQ(back.msg_type, SV2_FFI_MSG_REQUEST_TRANSACTION_DATA_SUCCESS);
+		CHECK_EQ(back.u.request_transaction_data_success.template_id, 7);
+		CHECK_EQ(back.u.request_transaction_data_success.transaction_list_count, 2);
+		CHECK_EQ(back.u.request_transaction_data_success.transaction_list.len, sizeof(txs));
+		CHECK(memcmp(back.u.request_transaction_data_success.transaction_list.data, txs, sizeof(txs)) == 0);
+		// a count the bytes do not hold is refused
+		m.u.request_transaction_data_success.transaction_list_count = 3;
+		CHECK_EQ(sv2_ffi_noise_encoded_size(&m), SV2_FFI_ERR_INVALID);
+
+		memset(wtxids, 0x5a, sizeof(wtxids));
+		memset(&m, 0, sizeof(m));
+		m.msg_type = SV2_FFI_MSG_DECLARE_MINING_JOB;
+		m.u.declare_mining_job.request_id = 2;
+		m.u.declare_mining_job.mining_job_token = bytes("tok", 3);
+		m.u.declare_mining_job.version = 0x20000000;
+		m.u.declare_mining_job.coinbase_tx_prefix = bytes(wtxids, 40);
+		m.u.declare_mining_job.coinbase_tx_suffix = bytes(wtxids, 20);
+		m.u.declare_mining_job.wtxid_list_count = 2;
+		m.u.declare_mining_job.wtxid_list = bytes(wtxids, sizeof(wtxids));
+		m.u.declare_mining_job.excess_data = bytes(NULL, 0);
+		CHECK_EQ(send_msg(miner, server, &m, 1, 0, &back), SV2_FFI_OK);
+		CHECK_EQ(back.msg_type, SV2_FFI_MSG_DECLARE_MINING_JOB);
+		CHECK_EQ(back.u.declare_mining_job.wtxid_list_count, 2);
+		CHECK(memcmp(back.u.declare_mining_job.wtxid_list.data, wtxids, sizeof(wtxids)) == 0);
+		CHECK(str_eq(back.u.declare_mining_job.mining_job_token, "tok"));
+		m.u.declare_mining_job.wtxid_list_count = 3;
+		CHECK_EQ(sv2_ffi_noise_encoded_size(&m), SV2_FFI_ERR_INVALID);
+	}
+
 	// SetTarget, server to miner, in one piece
 	memset(&m, 0, sizeof(m));
 	m.msg_type = SV2_FFI_MSG_SET_TARGET;

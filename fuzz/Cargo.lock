@@ -838,12 +838,14 @@ dependencies = [
  "codec_sv2",
  "common_messages_sv2",
  "framing_sv2",
+ "job_declaration_sv2",
  "key-utils",
  "mining_sv2",
  "noise_sv2",
  "parsers_sv2",
  "rand",
  "secp256k1 0.28.2",
+ "template_distribution_sv2",
 ]
 
 [[package]]

@@ -35,6 +35,8 @@ framing_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.
 binary_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1" }
 common_messages_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1" }
 mining_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1" }
+template_distribution_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1" }
+job_declaration_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1" }
 # server and client channels: extranonce prefixes, jobs, share validation
 channels_sv2 = { git = "https://github.com/stratum-mining/stratum", tag = "v1.14.0-rc.1" }
 # channels_sv2's own, for its Target and hash types

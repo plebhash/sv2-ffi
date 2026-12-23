@@ -11,7 +11,7 @@
 //!   chunking and the receive side reassembly; the authority key and
 //!   certificate come from `noise_sv2`.  The session takes and hands out
 //!   whole messages: a caller never sees a frame header.
-//! - `messages`: the common and mining messages as plain C records, and the
+//! - `messages`: the common, mining, template distribution and job declaration messages as plain C records, and the
 //!   field-by-field conversions between them and the crates' structs.
 //!   Which message a frame holds is decided by `parsers_sv2`, SRI's own
 //!   dispatcher, and the message type and channel_msg bit a record goes
