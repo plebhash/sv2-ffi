@@ -52,12 +52,14 @@ mod codec;
 mod ffi;
 mod keys;
 mod messages;
+mod protocol;
 
 pub use channels::*;
 pub use codec::*;
 pub use ffi::Sv2FfiBytes;
 pub use keys::*;
 pub use messages::*;
+pub use protocol::*;
 
 // The header lets a caller move an object to another thread between calls,
 // which needs every object a `_new()` hands out to be Send.

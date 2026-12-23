@@ -404,6 +404,167 @@
 // SubmitSolution
 #define SV2_FFI_MSG_SUBMIT_SOLUTION 118
 
+// `protocol` of SetupConnection: the mining protocol
+#define SV2_FFI_PROTOCOL_MINING 0
+
+// `protocol` of SetupConnection: the job declaration protocol
+#define SV2_FFI_PROTOCOL_JOB_DECLARATION 1
+
+// `protocol` of SetupConnection: the template distribution protocol
+#define SV2_FFI_PROTOCOL_TEMPLATE_DISTRIBUTION 2
+
+// "unsupported-feature-flags"
+#define SV2_FFI_ERROR_CODE_SETUP_CONNECTION_UNSUPPORTED_FEATURE_FLAGS 0
+
+// "unsupported-protocol"
+#define SV2_FFI_ERROR_CODE_SETUP_CONNECTION_UNSUPPORTED_PROTOCOL 1
+
+// "missing-declare-tx-data-flag"
+#define SV2_FFI_ERROR_CODE_SETUP_CONNECTION_MISSING_DECLARE_TX_DATA_FLAG 2
+
+// "protocol-version-mismatch"
+#define SV2_FFI_ERROR_CODE_SETUP_CONNECTION_PROTOCOL_VERSION_MISMATCH 3
+
+// "standard-channels-not-supported-for-custom-work"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_STANDARD_CHANNELS_NOT_SUPPORTED_FOR_CUSTOM_WORK 4
+
+// "extended-channels-not-supported-for-standard-jobs"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_EXTENDED_CHANNELS_NOT_SUPPORTED_FOR_STANDARD_JOBS 5
+
+// "channel-capacity-exhausted"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_CHANNEL_CAPACITY_EXHAUSTED 6
+
+// "invalid-user-identity"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_USER_IDENTITY 7
+
+// "invalid-nominal-hashrate"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_NOMINAL_HASHRATE 8
+
+// "min-extranonce-size-too-large"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_MIN_EXTRANONCE_SIZE_TOO_LARGE 9
+
+// "max-target-out-of-range"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE 10
+
+// "unsupported-min-extranonce-size"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_UNSUPPORTED_MIN_EXTRANONCE_SIZE 11
+
+// "unknown-user"
+#define SV2_FFI_ERROR_CODE_OPEN_MINING_CHANNEL_UNKNOWN_USER 12
+
+// "invalid-nominal-hashrate"
+#define SV2_FFI_ERROR_CODE_UPDATE_CHANNEL_INVALID_NOMINAL_HASHRATE 13
+
+// "max-target-out-of-range"
+#define SV2_FFI_ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE 14
+
+// "invalid-channel-id"
+#define SV2_FFI_ERROR_CODE_UPDATE_CHANNEL_INVALID_CHANNEL_ID 15
+
+// "invalid-channel-id"
+#define SV2_FFI_ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID 16
+
+// "invalid-share"
+#define SV2_FFI_ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE 17
+
+// "stale-share"
+#define SV2_FFI_ERROR_CODE_SUBMIT_SHARES_STALE_SHARE 18
+
+// "invalid-job-id"
+#define SV2_FFI_ERROR_CODE_SUBMIT_SHARES_INVALID_JOB_ID 19
+
+// "difficulty-too-low"
+#define SV2_FFI_ERROR_CODE_SUBMIT_SHARES_DIFFICULTY_TOO_LOW 20
+
+// "duplicate-share"
+#define SV2_FFI_ERROR_CODE_SUBMIT_SHARES_DUPLICATE_SHARE 21
+
+// "bad-extranonce-size"
+#define SV2_FFI_ERROR_CODE_SUBMIT_SHARES_BAD_EXTRANONCE_SIZE 22
+
+// "version-rolling-not-allowed"
+#define SV2_FFI_ERROR_CODE_VERSION_ROLLING_NOT_ALLOWED 23
+
+// "invalid-non-rollable-version-bit"
+#define SV2_FFI_ERROR_CODE_SUBMIT_SHARES_INVALID_NON_ROLLABLE_VERSION_BIT 24
+
+// "jd-not-supported"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_JD_NOT_SUPPORTED 25
+
+// "invalid-channel-id"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_CHANNEL_ID 26
+
+// "invalid-mining-job-token"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MINING_JOB_TOKEN 27
+
+// "job-not-yet-validated"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_JOB_NOT_YET_VALIDATED 28
+
+// "stale-chain-tip"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP 29
+
+// "invalid-ntime-start"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NTIME_START 30
+
+// "invalid-nbits"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NBITS 31
+
+// "invalid-version"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_VERSION 32
+
+// "invalid-coinbase-tx"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX 33
+
+// "invalid-coinbase-tx-version"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX_VERSION 34
+
+// "invalid-coinbase-prefix"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_PREFIX 35
+
+// "invalid-coinbase-tx-input-n-sequence"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX_INPUT_N_SEQUENCE 36
+
+// "invalid-coinbase-tx-outputs"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX_OUTPUTS 37
+
+// "invalid-coinbase-tx-locktime"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX_LOCKTIME 38
+
+// "invalid-merkle-path"
+#define SV2_FFI_ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MERKLE_PATH 39
+
+// "stale-template-id"
+#define SV2_FFI_ERROR_CODE_REQUEST_TRANSACTION_DATA_STALE_TEMPLATE_ID 40
+
+// "template-id-not-found"
+#define SV2_FFI_ERROR_CODE_REQUEST_TRANSACTION_DATA_TEMPLATE_ID_NOT_FOUND 41
+
+// "invalid-mining-job-token"
+#define SV2_FFI_ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN 42
+
+// "missing-txs"
+#define SV2_FFI_ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS 43
+
+// "invalid-coinbase-tx"
+#define SV2_FFI_ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX 44
+
+// "invalid-coinbase-tx-input"
+#define SV2_FFI_ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX_INPUT 45
+
+// "internal-error"
+#define SV2_FFI_ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR 46
+
+// "stale-chain-tip"
+#define SV2_FFI_ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP 47
+
+// "invalid-job"
+#define SV2_FFI_ERROR_CODE_DECLARE_MINING_JOB_INVALID_JOB 48
+
+// Not a code of the wire: the one a client channel counts a rejected
+// share under when the code it was rejected with is none the crate knows
+// (`sv2_ffi_client_extended_channel_rejected_shares_error_count()`)
+#define SV2_FFI_ERROR_CODE_UNKNOWN 49
+
 // One client extended channel.  Opaque to C.
 typedef struct Sv2FfiClientExtendedChannel Sv2FfiClientExtendedChannel;
 
@@ -3891,6 +4052,66 @@ int32_t sv2_ffi_certificate_verify(const uint8_t *certificate,
 // # Safety
 // `certificate` must point at `SV2_FFI_CERTIFICATE_SIZE` readable bytes.
 int32_t sv2_ffi_certificate_check_validity_window(const uint8_t *certificate, uint32_t now);
+
+// Whether the `flags` of a mining SetupConnection have REQUIRES_STANDARD_JOBS.
+bool sv2_ffi_has_requires_std_job(uint32_t flags);
+
+// Whether the `flags` of a mining SetupConnection have REQUIRES_WORK_SELECTION.
+bool sv2_ffi_has_work_selection(uint32_t flags);
+
+// Whether the `flags` of a mining SetupConnection have REQUIRES_VERSION_ROLLING.
+bool sv2_ffi_has_version_rolling(uint32_t flags);
+
+// Whether `flags` have DECLARE_TX_DATA.
+bool sv2_ffi_has_declare_tx_data(uint32_t flags);
+
+// The `flags` of a mining SetupConnection with REQUIRES_STANDARD_JOBS set.
+uint32_t sv2_ffi_setup_connection_set_requires_standard_job(uint32_t flags);
+
+// Whether the `flags` of a mining SetupConnection have
+// REQUIRES_STANDARD_JOBS.
+bool sv2_ffi_setup_connection_requires_standard_job(uint32_t flags);
+
+// The `flags` of a job declaration SetupConnection with the bit that says
+// the client allows full template mode set.
+uint32_t sv2_ffi_setup_connection_allow_full_template_mode(uint32_t flags);
+
+// The crate's check of the flags of a SetupConnection of `protocol`.  For
+// the mining protocol: whether `required_flags` has the work selection
+// and the version rolling bit wherever `available_flags` has it; the
+// other bits do not count.  For the job declaration protocol: false only
+// when `available_flags` has bit 0 and `required_flags` does not.  Always
+// false for a protocol that defines no
+// flags, the template distribution one among them, and for one the crates
+// have no name for.
+bool sv2_ffi_setup_connection_check_flags(uint8_t protocol,
+                                          uint32_t available_flags,
+                                          uint32_t required_flags);
+
+// The version to answer a SetupConnection of `min_version` to
+// `max_version` with, for a server that supports `supported_min` to
+// `supported_max`: the highest one both have, or `SV2_FFI_ERR_UNSUPPORTED` when
+// they have none.
+int32_t sv2_ffi_setup_connection_get_version(uint16_t min_version,
+                                             uint16_t max_version,
+                                             uint16_t supported_min,
+                                             uint16_t supported_max);
+
+// The name of the message type `msg_type`, such as "SetupConnection",
+// written to `out` (capacity `cap`) without a terminating NUL, for logs;
+// "Unknown Message" for a type the crates have no name for.  Returns its
+// length, `SV2_FFI_ERR_OVERFLOW` when `cap` is short of it, or
+// `SV2_FFI_ERR_INVALID` for a NULL `out` with a `cap` above 0.
+//
+// # Safety
+// `out` must point at `cap` writable bytes.
+int32_t sv2_ffi_message_type_name(uint8_t msg_type, uint8_t *out, uint32_t cap);
+
+// The error code string an `.Error` message carries for one of the
+// `SV2_FFI_ERROR_CODE_*` constants, as the crates spell it: static bytes,
+// not NUL terminated, valid for the life of the program.  An empty range
+// for a value that is none of them.
+struct Sv2FfiBytes sv2_ffi_error_code(uint32_t code);
 
 #ifdef __cplusplus
 }  // extern "C"

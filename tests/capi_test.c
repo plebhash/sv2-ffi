@@ -1956,6 +1956,55 @@ static void test_utilities(void) {
 	sv2_ffi_extranonce_allocator_free(a);
 }
 
+// What the message crates offer next to their messages: the flags and the
+// versions of a SetupConnection, the names of the message types, and the
+// error code strings.
+static void test_protocol(void) {
+	char name[64];
+	Sv2FfiBytes code;
+
+	CHECK_EQ(SV2_FFI_PROTOCOL_MINING, 0);
+	CHECK_EQ(SV2_FFI_PROTOCOL_JOB_DECLARATION, 1);
+	CHECK_EQ(SV2_FFI_PROTOCOL_TEMPLATE_DISTRIBUTION, 2);
+	// REQUIRES_STANDARD_JOBS is bit 0, REQUIRES_WORK_SELECTION bit 1 and
+	// REQUIRES_VERSION_ROLLING bit 2
+	CHECK(sv2_ffi_has_requires_std_job(1) && !sv2_ffi_has_requires_std_job(6));
+	CHECK(sv2_ffi_has_work_selection(2) && !sv2_ffi_has_work_selection(5));
+	CHECK(sv2_ffi_has_version_rolling(4) && !sv2_ffi_has_version_rolling(3));
+	CHECK(sv2_ffi_has_declare_tx_data(1) && !sv2_ffi_has_declare_tx_data(0));
+	CHECK_EQ(sv2_ffi_setup_connection_set_requires_standard_job(4), 5);
+	CHECK(sv2_ffi_setup_connection_requires_standard_job(5) && !sv2_ffi_setup_connection_requires_standard_job(4));
+	CHECK_EQ(sv2_ffi_setup_connection_allow_full_template_mode(0), 1);
+	// a requirement set on one side has to be set on the other; template
+	// distribution has no flags to check
+	CHECK(sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_MINING, 0, 0));
+	CHECK(sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_MINING, 0, 2));
+	CHECK(sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_MINING, 6, 6));
+	CHECK(!sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_MINING, 2, 0));
+	CHECK(!sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_MINING, 4, 2));
+	CHECK(!sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_TEMPLATE_DISTRIBUTION, 0, 0));
+	CHECK(!sv2_ffi_setup_connection_check_flags(9, 0, 0));
+	CHECK_EQ(sv2_ffi_setup_connection_get_version(2, 2, 2, 2), 2);
+	CHECK_EQ(sv2_ffi_setup_connection_get_version(2, 5, 2, 3), 3);
+	CHECK_EQ(sv2_ffi_setup_connection_get_version(3, 5, 2, 2), SV2_FFI_ERR_UNSUPPORTED);
+	// version 0 is a version
+	CHECK_EQ(sv2_ffi_setup_connection_get_version(0, 0, 0, 0), 0);
+
+	CHECK_EQ(sv2_ffi_message_type_name(SV2_FFI_MSG_SETUP_CONNECTION, (uint8_t *)name, sizeof(name)), 15);
+	CHECK(memcmp(name, "SetupConnection", 15) == 0);
+	CHECK_EQ(sv2_ffi_message_type_name(SV2_FFI_MSG_SETUP_CONNECTION, (uint8_t *)name, 3), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_message_type_name(SV2_FFI_MSG_SETUP_CONNECTION, NULL, 30), SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_message_type_name(0xee, (uint8_t *)name, sizeof(name)) > 0);
+
+	code = sv2_ffi_error_code(SV2_FFI_ERROR_CODE_SETUP_CONNECTION_UNSUPPORTED_PROTOCOL);
+	CHECK(str_eq(code, "unsupported-protocol"));
+	code = sv2_ffi_error_code(SV2_FFI_ERROR_CODE_SUBMIT_SHARES_DUPLICATE_SHARE);
+	CHECK(str_eq(code, "duplicate-share"));
+	// the same string a channel status gives
+	CHECK(str_eq(sv2_ffi_channel_error_code(SV2_FFI_ERR_SHARE_DUPLICATE), "duplicate-share"));
+	CHECK_EQ(sv2_ffi_error_code(100000).len, 0);
+}
+
 // A server that acknowledges on its own clock opens its channels with a
 // batch size of 0, and closes the batch when it is time.
 static void test_partial_share_batch(void) {
@@ -2820,6 +2869,7 @@ int main(void) {
 	test_template_jobs();
 	test_client_job_views();
 	test_utilities();
+	test_protocol();
 	test_standard_channel();
 	test_client_extended_channel();
 	test_client_standard_channel();
