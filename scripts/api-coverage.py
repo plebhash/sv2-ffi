@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that the C API covers the public API of the crates it wraps.
+"""Check that the C API covers the public API of the crates it exposes.
 
     api-coverage.py <api-coverage.txt> <sv2_ffi.h> <crate>.json ...
 

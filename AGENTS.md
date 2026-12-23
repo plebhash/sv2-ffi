@@ -16,25 +16,40 @@ C bindings to the Stratum V2 Reference Implementation: a C API over the crates p
 
 Every protocol decision is made by a `stratum` crate: the Noise handshake and the encrypted transport by `codec_sv2`, message dispatch and encoding by `parsers_sv2` and the subprotocol message crates, channel state and share validation by `channels_sv2`. Code in this repository converts between C records and the crates' types, maps errors to C status codes and owns nothing else. Whenever a change would reimplement something a crate already does, or would make a protocol decision the crate does not, stop and say so: the fix belongs in `stratum`, and this repository follows it with the next release.
 
-Expose the crates' public API, not their plumbing. `binary_sv2`, `buffer_sv2`, `framing_sv2` and `handlers_sv2` are not part of the C API beyond what a caller strictly needs to read and write frames on its own socket.
+### Which crates the C API exposes
+
+The C API exposes three things, each in the shape its crate gives it:
+
+- a session, from `codec_sv2`: the handshake, and messages encoded to and decoded from a byte stream;
+- the messages, from the four subprotocol crates (`common_messages_sv2`, `mining_sv2`, `template_distribution_sv2`, `job_declaration_sv2`): one C record a message, and what those crates have next to their messages (constants, flag helpers);
+- channels, from `channels_sv2`: the allocator and its prefixes, the channels, their jobs, the job factory, vardiff and the utilities.
+
+Every other crate is plumbing under `codec_sv2` and stays hidden behind the session: `noise_sv2`, `parsers_sv2`, `framing_sv2`, `binary_sv2`, `buffer_sv2`, and `handlers_sv2`. A C caller never sees a frame, a cipher, a parser or a serializer. Do not bind their public API, and do not add a function because one of them has it. What reaches C from them is only what a caller of the session cannot do without, and each such piece is named here:
+
+- from `noise_sv2`: the authority's keys and the certificate a responder presents, since an authority issues certificates outside any session;
+- from `parsers_sv2`: nothing of its own beyond the name of a message type; it decides what a frame holds, inside the session's decode.
+
+Whenever a change would add to that list, stop and ask. [`sv2-uniffi`](https://github.com/stratum-mining/sv2-uniffi) draws the same line, and is the reference when in doubt about whether something belongs in the exported API: it keeps the surface to what a caller needs, and so does this repository.
 
 ## Cross-repo development
 
 This repository depends on the `stratum` crates as released on crates.io, never on a git revision. A change this repository needs in a crate goes to `stratum` first, as its own issue and PR there, and reaches here with the next release. Whenever a bump of the `stratum` crates changes a message struct or a channel API, the bindings and the committed header change in the same PR as the bump.
 
-### The whole public API
+### The whole public API of the exposed crates
 
-The C API covers the whole public API of every crate it wraps (`channels_sv2`, `codec_sv2`, `noise_sv2`, `parsers_sv2` and the four subprotocol message crates), not the part someone needed first. [`api-coverage.txt`](api-coverage.txt) has a line for every public item of those crates: the C names it is reached through, or the reason it is left out. `scripts/api-coverage.sh` checks that file against the crates and the header, and CI runs it, so an item without a line fails the build. Only a line that leaves items out may match more than one, and it states how many: a new item of a crate is never taken in by a pattern written before it existed. A line says what is true of the crate and of `src/`: an item is "reached through" a C name only when a caller of that name gets all the item gives.
+For the crates the C API exposes (`channels_sv2`, `codec_sv2` and the four subprotocol message crates, see "Which crates the C API exposes"), it covers their whole public API, not the part someone needed first. This does not extend to the crates under `codec_sv2`: their public API is not a list of things to bind.
+
+[`api-coverage.txt`](api-coverage.txt) has a line for every public item of the exposed crates: the C names it is reached through, or the reason it is left out. `scripts/api-coverage.sh` checks that file against the crates and the header, and CI runs it, so an item without a line fails the build. Only a line that leaves items out may match more than one, and it states how many: a new item of a crate is never taken in by a pattern written before it existed. A line says what is true of the crate and of `src/`: an item is "reached through" a C name only when a caller of that name gets all the item gives.
 
 The check does not see enum variants, struct fields or trait implementations: their type stands for them. For the variants of the errors a channel, the allocator and the job factory return, the `err` function that gives each its status matches without a wildcard arm, so a new variant does not compile until it has one. Whenever adding such a function, write it the same way. An error enum whose variants share one status says so on its line.
 
-A reason to leave an item out is one of: it is one of Rust's own means with nothing in it for C (a lifetime conversion, a generic random number generator), it is a part a channel or a session is built from and drives itself, or the human decided it, with the date. "Nobody asked for it yet" is not a reason, and neither is "it is a lot of work". Whenever the list of items left out would grow, stop and ask.
+A reason to leave an item out is one of: it is one of Rust's own means with nothing in it for C (a lifetime conversion, a generic random number generator), it is a part a channel or a session is built from and drives itself (among them what `codec_sv2` re-exports of the crates under it), or the human decided it, with the date. "Nobody asked for it yet" is not a reason, and neither is "it is a lot of work". Whenever the list of items left out would grow, stop and ask.
 
 ### Following a `stratum` release
 
 This repository is the layer programs in other languages bind against to reach `stratum`, so when `stratum` changes, the C API changes with it, in full. Fixing what no longer compiles is where a bump starts, not what it is. Whenever bumping the `stratum` crates, read every commit between the two releases that touches a crate this repository wraps, breaking or not, and work out what each one means for a C caller:
 
-- a new public item gets its binding in the same PR, with its C tests, and its line in `api-coverage.txt`: the check fails until it has one;
+- a new public item of an exposed crate gets its binding in the same PR, with its C tests, and its line in `api-coverage.txt`: the check fails until it has one. A new public item of a crate under `codec_sv2` gets none, unless the session cannot be used without it;
 - a behaviour change that compiles unchanged (a value a crate starts to refuse, a check it starts to make, an obligation it puts on the application) gets a test and a line in the documentation of the functions it reaches;
 - a change with no effect on a C caller is still listed, with the reason.
 

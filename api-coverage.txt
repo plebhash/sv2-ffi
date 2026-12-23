@@ -1,4 +1,7 @@
-# What the C API does with each public item of the crates it wraps.
+# What the C API does with each public item of the crates it exposes:
+# channels_sv2, codec_sv2 and the four subprotocol message crates.  The
+# crates under codec_sv2 (noise_sv2, parsers_sv2, framing_sv2, binary_sv2)
+# are not listed: see AGENTS.md.
 # scripts/api-coverage.py checks it against the crates and the header:
 #
 #   <item> = <C name>[, <C name>...]    reached through these
@@ -13,15 +16,11 @@
 
 ########## left out: Rust's own means, with nothing for C in them
 
-*::into_owned = ! 48 lifetime conversion: a C record has no lifetime to shed
+*::into_owned = ! 41 lifetime conversion: a C record has no lifetime to shed
 *::as_owned = ! 41 lifetime conversion: a C record has no lifetime to shed
-*_sv2::*Owned = ! 49 the owned mirror of a type, for Rust to keep it past the bytes it was read from
+*_sv2::*Owned = ! 41 the owned mirror of a type, for Rust to keep it past the bytes it was read from
 *_sv2::*Owned::* = ! 19 the same method on the owned mirror of a type
 codec_sv2::encoder::WithNoise::encode_transport = ! 1 encode_transport_into with an allocation; the binding uses that one
-noise_sv2::Initiator::new = ! 1 from_raw_k with a Rust key type; the binding gives the key as bytes
-parsers_sv2::MiningDeviceMessages = ! 1 the messages a mining device could send, as a Rust type: a C caller tells a message by its msg_type
-parsers_sv2::IsSv2Message::channel_bit = ! 1 the channel_msg bit of a message, as the CHANNEL_BIT constants below
-*::*_with_rng = ! 4 takes a Rust random number generator; the binding uses the thread-local CSPRNG
 *::with_capacity = ! 4 a capacity that only sizes a buffer under the with_buffer_pool feature, which the bindings do not enable
 channels_sv2::target::u256_to_block_hash = ! 1 conversion between two Rust types of the same 32 bytes
 channels_sv2::target::from_u128_to_u256 = ! 1 conversion between two Rust integer types
@@ -30,24 +29,6 @@ channels_sv2::target::bytes_to_hex = ! 1 hex formatting, which C has
 ########## left out: the frame header, which the session reads and writes
 
 *_sv2::CHANNEL_BIT_* = ! 41 the channel_msg bit of each message type, which the session sets when it encodes and parsers_sv2 checks when it decodes
-
-########## left out: extensions (decided 2026-12-22: no user of the bindings relies on them yet)
-
-parsers_sv2::Tlv = ! 1 extensions
-parsers_sv2::Tlv::* = ! 5 extensions
-parsers_sv2::TlvList = ! 1 extensions
-parsers_sv2::TlvList::* = ! 6 extensions
-parsers_sv2::TlvField = ! 1 extensions
-parsers_sv2::TlvField::* = ! 6 extensions
-parsers_sv2::IsSv2Message::extension_type = ! 1 extensions
-parsers_sv2::TlvError = ! 1 extensions
-parsers_sv2::TLV_HEADER_SIZE = ! 1 extensions
-parsers_sv2::ExtensionError = ! 1 extensions
-parsers_sv2::UserIdentityError = ! 1 extensions
-parsers_sv2::Extensions = ! 1 extensions
-parsers_sv2::ExtensionsNegotiation = ! 1 extensions
-parsers_sv2::ExtensionsNegotiationTypes = ! 1 extensions
-parsers_sv2::parse_message_frame_with_tlvs = ! 1 extensions
 
 ########## left out: the parts a channel or a session is built from
 
@@ -64,17 +45,6 @@ channels_sv2::client::share_accounting::ShareAccounting::track_validated_share =
 channels_sv2::client::share_accounting::ShareAccounting::increment_blocks_found = ! 1 a channel's validate_share drives it; a channel hands its accounting out read-only
 channels_sv2::client::share_accounting::ShareAccounting::update_best_diff = ! 1 a channel's validate_share drives it; a channel hands its accounting out read-only
 channels_sv2::client::share_accounting::ShareAccounting::set_prev_hash = ! 1 a channel drives it when its chain tip changes
-noise_sv2::NoiseEngine = ! 1 the cipher pair of a session, which codec_sv2 drives
-noise_sv2::NoiseEngine::* = ! 3 the cipher pair of a session, which codec_sv2 drives
-noise_sv2::NoiseEncryptor = ! 1 the cipher pair of a session, which codec_sv2 drives
-noise_sv2::NoiseEncryptor::* = ! 1 the cipher pair of a session, which codec_sv2 drives
-noise_sv2::NoiseDecryptor = ! 1 the cipher pair of a session, which codec_sv2 drives
-noise_sv2::NoiseDecryptor::* = ! 1 the cipher pair of a session, which codec_sv2 drives
-noise_sv2::NOISE_HASHED_PROTOCOL_NAME_CHACHA = ! 1 a constant of the handshake transcript
-noise_sv2::NOISE_FRAME_HEADER_SIZE = ! 1 a size of the wire format the session handles
-noise_sv2::AEAD_MAC_LEN = ! 1 a size of the wire format the session handles
-noise_sv2::ENCRYPTED_ELLSWIFT_ENCODING_SIZE = ! 1 a size inside act 2, whose own size is SV2_FFI_ACT2_SIZE
-noise_sv2::ENCRYPTED_SIGNATURE_NOISE_MESSAGE_SIZE = ! 1 a size inside act 2, whose own size is SV2_FFI_ACT2_SIZE
 codec_sv2::ENCRYPTED_SV2_FRAME_HEADER_SIZE = ! 1 a size of the wire format the session handles
 codec_sv2::SV2_FRAME_PLAINTEXT_CHUNK_SIZE = ! 1 a size of the wire format the session handles
 codec_sv2::ExpectsHandshakeMessage = ! 1 the trait that types a handshake state
@@ -85,18 +55,13 @@ codec_sv2::HandshakeMessage = ! 1 a frame type of framing_sv2, re-exported: fram
 codec_sv2::EncodableFrame = ! 1 a trait of the frames of framing_sv2, re-exported: frames are not part of the C API
 codec_sv2::MessageFrame = ! 1 a frame type of framing_sv2, re-exported: frames are not part of the C API
 codec_sv2::SizeHint = ! 1 a type of framing_sv2, re-exported: what a frame reports of its size, which the session reads
-noise_sv2::AeadBuffer = ! 1 the buffer trait of the cipher pair, which codec_sv2 drives
-noise_sv2::AeadError = ! 1 the error of the cipher pair, which codec_sv2 drives
 codec_sv2::Result = ! 1 a Rust alias
 
 ########## left out: the same call with the system clock, where the binding takes `now`
 
-noise_sv2::Initiator::step_2 = ! 1 step_2_with_now with the system clock; the binding takes `now`
-noise_sv2::Responder::new = ! 1 new_with_now_rng with the system clock; the binding takes `now`
-noise_sv2::SignatureNoiseMessage::verify = ! 1 verify_with_now with the system clock; the binding takes `now`
 codec_sv2::Handshake::step_2 = ! 1 step_2_with_now with the system clock; the binding takes `now`
 
-########## the session: codec_sv2 and noise_sv2
+########## the session: codec_sv2
 
 codec_sv2::Encoder = Sv2FfiPlain
 codec_sv2::Decoder = Sv2FfiPlain
@@ -135,41 +100,9 @@ codec_sv2::decoder::WithNoise::advance = sv2_ffi_noise_try_decode
 codec_sv2::Decrypted = sv2_ffi_noise_try_decode, SV2_FFI_NEED_MORE
 codec_sv2::SerializedFrame = Sv2FfiMessage
 codec_sv2::Error = SV2_FFI_ERR_CRYPTO, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_CERT
-noise_sv2::Initiator = Sv2FfiNoise
-noise_sv2::Initiator::from_raw_k = sv2_ffi_noise_initiator_new
-noise_sv2::Initiator::step_0 = sv2_ffi_noise_initiator_step0
-noise_sv2::Initiator::step_2_with_now = sv2_ffi_noise_initiator_step2
-noise_sv2::Responder = Sv2FfiNoise
-noise_sv2::Responder::from_certificate = sv2_ffi_noise_responder_new
-noise_sv2::Responder::new_with_now_rng = sv2_ffi_noise_responder_new_with_authority
-noise_sv2::Responder::step_1 = sv2_ffi_noise_responder_step1
-noise_sv2::SignatureNoiseMessage = SV2_FFI_CERTIFICATE_SIZE, Sv2FfiCertificate
-noise_sv2::SignatureNoiseMessage::sign = sv2_ffi_certificate_sign
-noise_sv2::SignatureNoiseMessage::verify_with_now = sv2_ffi_certificate_verify
-noise_sv2::SignatureNoiseMessage::check_validity_window = sv2_ffi_certificate_check_validity_window
-noise_sv2::Certificate = Sv2FfiCertificate
-noise_sv2::CertificateError = SV2_FFI_ERR_CERT, SV2_FFI_ERR_CERT_VERSION, SV2_FFI_ERR_CERT_WINDOW, SV2_FFI_ERR_CERT_NOT_YET_VALID, SV2_FFI_ERR_CERT_EXPIRED
-noise_sv2::Error = SV2_FFI_ERR_CRYPTO, SV2_FFI_ERR_CERT
-noise_sv2::CERTIFICATE_TIME_LEEWAY = SV2_FFI_CERTIFICATE_TIME_LEEWAY
-noise_sv2::CERTIFICATE_VERSION = SV2_FFI_CERTIFICATE_VERSION
-noise_sv2::SIGNATURE_NOISE_MESSAGE_SIZE = SV2_FFI_CERTIFICATE_SIZE
-noise_sv2::ELLSWIFT_ENCODING_SIZE = SV2_FFI_ACT1_SIZE
-noise_sv2::INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE = SV2_FFI_ACT2_SIZE
 
-########## messages: parsers_sv2 and the subprotocol crates
+########## messages: the subprotocol crates
 
-parsers_sv2::AnyMessage = Sv2FfiMessage
-parsers_sv2::CommonMessages = Sv2FfiMessage
-parsers_sv2::Mining = Sv2FfiMessage
-parsers_sv2::TemplateDistribution = Sv2FfiMessage
-parsers_sv2::JobDeclaration = Sv2FfiMessage
-parsers_sv2::CommonMessageTypes = SV2_FFI_MSG_SETUP_CONNECTION
-parsers_sv2::MiningTypes = SV2_FFI_MSG_SET_TARGET
-parsers_sv2::TemplateDistributionTypes = SV2_FFI_MSG_NEW_TEMPLATE
-parsers_sv2::JobDeclarationTypes = SV2_FFI_MSG_DECLARE_MINING_JOB
-parsers_sv2::IsSv2Message = sv2_ffi_noise_encode
-parsers_sv2::ParserError = SV2_FFI_ERR_UNSUPPORTED, SV2_FFI_ERR_UNKNOWN_EXTENSION, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_TRUNCATED
-parsers_sv2::message_type_to_name = sv2_ffi_message_type_name
 mining_sv2::NewExtendedMiningJob::is_future = Sv2FfiNewMiningJob, Sv2FfiNewExtendedMiningJob
 mining_sv2::NewMiningJob::is_future = Sv2FfiNewMiningJob, Sv2FfiNewExtendedMiningJob
 mining_sv2::NewExtendedMiningJob::set_future = Sv2FfiNewMiningJob, Sv2FfiNewExtendedMiningJob
@@ -328,7 +261,6 @@ channels_sv2::Vardiff::reset_counter = sv2_ffi_vardiff_reset_counter
 channels_sv2::Vardiff::set_timestamp_of_last_update = sv2_ffi_vardiff_set_timestamp_of_last_update
 channels_sv2::Vardiff::shares_since_last_update = sv2_ffi_vardiff_shares_since_last_update
 channels_sv2::Vardiff::try_vardiff = sv2_ffi_vardiff_try_vardiff
-parsers_sv2::IsSv2Message::message_type = Sv2FfiMessage
 channels_sv2::VardiffState = Sv2FfiVardiff, sv2_ffi_vardiff_set_min_allowed_hashrate
 channels_sv2::VardiffState::new = sv2_ffi_vardiff_new
 channels_sv2::vardiff::error::VardiffError = SV2_FFI_ERR_CH_OTHER

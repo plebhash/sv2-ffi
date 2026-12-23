@@ -1,9 +1,9 @@
 #!/bin/sh
-# Check that the C API covers the public API of the crates it wraps:
+# Check that the C API covers the public API of the crates it exposes:
 #
 #   scripts/api-coverage.sh
 #
-# has rustdoc describe each wrapped crate as JSON, which needs a nightly
+# has rustdoc describe each of those crates as JSON, which needs a nightly
 # toolchain (NIGHTLY, default "nightly"), and hands the result to
 # scripts/api-coverage.py with api-coverage.txt and the committed header.
 # CARGO_TARGET_DIR is honoured; by default the docs go in target/api.
@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 NIGHTLY=${NIGHTLY:-nightly}
 TARGET_DIR=${CARGO_TARGET_DIR:-"$HERE/target"}/api
 # the crates whose public API the C API is held to
-CRATES="channels_sv2 codec_sv2 common_messages_sv2 job_declaration_sv2 mining_sv2 noise_sv2 parsers_sv2 template_distribution_sv2"
+CRATES="channels_sv2 codec_sv2 common_messages_sv2 job_declaration_sv2 mining_sv2 template_distribution_sv2"
 
 set --
 for crate in $CRATES; do
