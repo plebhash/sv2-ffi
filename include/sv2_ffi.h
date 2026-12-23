@@ -16,9 +16,10 @@
 /*
  * Memory
  *   Buffers belong to the caller.  The Rust allocations a caller holds are
- *   the objects of the _new() functions and the extranonce prefix objects
- *   (_allocate_extended(), _allocate_standard(), _from_wire()), each
- *   released with its _free():
+ *   the objects of the _new() functions, the extranonce prefix objects
+ *   (_allocate_extended(), _allocate_standard(), _from_wire()) and the job
+ *   objects (the factory's _new_*_job*(), _job_from_*(), _job_clone()),
+ *   each released with its _free():
  *   a Sv2FfiNoise per connection, and in the channels API an allocator,
  *   its prefix objects and a channel object per channel, which
  *   keeps the jobs it is given.
@@ -203,8 +204,8 @@
 // A channel whose full extranonce size is not the group channel's
 #define SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE -42
 
-// The job was not built from what was asked for: its `origin` says what
-// it was built from
+// The job was not built from what was asked for, or from what the call
+// takes: its `origin` says what it was built from
 #define SV2_FFI_ERR_CH_JOB_ORIGIN -43
 
 // The share is invalid for another reason: "invalid-share"
@@ -591,6 +592,9 @@ typedef struct Sv2FfiClientStandardChannel Sv2FfiClientStandardChannel;
 // One extended channel.  Opaque to C.
 typedef struct Sv2FfiExtendedChannel Sv2FfiExtendedChannel;
 
+// One extended job.  Opaque to C.
+typedef struct Sv2FfiExtendedJob Sv2FfiExtendedJob;
+
 // One extranonce allocator.  Opaque to C.
 typedef struct Sv2FfiExtranonceAllocator Sv2FfiExtranonceAllocator;
 
@@ -619,6 +623,9 @@ typedef struct Sv2FfiPlain Sv2FfiPlain;
 
 // One standard channel.  Opaque to C.
 typedef struct Sv2FfiStandardChannel Sv2FfiStandardChannel;
+
+// One standard job.  Opaque to C.
+typedef struct Sv2FfiStandardJob Sv2FfiStandardJob;
 
 // The vardiff state of one channel (`channels_sv2::VardiffState`): the
 // shares seen since the last adjustment and when that was.  Opaque to C.
@@ -3121,20 +3128,27 @@ int32_t sv2_ffi_extended_channel_on_set_custom_mining_job(struct Sv2FfiExtendedC
                                                           const struct Sv2FfiSetCustomMiningJob *m,
                                                           uint32_t *job_id);
 
-// Take the job `job_id` of `group`, its active job or one of its future
-// ones, as this channel's: for a job that is sent once to the group
-// channel, so that this channel can validate the shares on it.  An active
+// Take `job`, a copy of a group channel's job
+// (`sv2_ffi_group_channel_active_job_clone()`, `_future_job_clone()`), as
+// this channel's: for a job that is sent once to the group channel, so
+// that this channel can validate the shares on it.  The channel keeps a
+// copy with its own extranonce prefix; `job` is left as it is.  An active
 // job whose `ntime_start` is below this channel's chain tip is refused
 // (`SV2_FFI_ERR_CH_NTIME_START`), and so is a job that allows version
 // rolling on a channel that does not (`SV2_FFI_ERR_CH_VERSION_ROLLING`);
-// the channel is left unchanged.  `SV2_FFI_ERR_CH_JOB_ID` when the group
-// has no such job.  Not for a connection that requires custom work.
+// the channel is left unchanged.  A job built from a SetCustomMiningJob
+// belongs to one extended channel and is no group's to share:
+// `SV2_FFI_ERR_CH_JOB_ORIGIN`.  Nothing else of the job is checked: that
+// it is the one sent to the group this channel is in, built for this
+// channel's full extranonce size, is the caller's to see to, and a job
+// whose bytes do not fit has every share on it refused.  A job with the id
+// of one the channel has takes its place.  Not for a connection that
+// requires custom work.
 //
 // # Safety
-// `ch` must be a live channel and `group` a live group channel.
+// `ch` must be a live channel and `job` a live job.
 int32_t sv2_ffi_extended_channel_on_group_channel_job(struct Sv2FfiExtendedChannel *ch,
-                                                      const struct Sv2FfiGroupChannel *group,
-                                                      uint32_t job_id);
+                                                      const struct Sv2FfiExtendedJob *job);
 
 // Whether the channel remembers `hash` (32 bytes: the double SHA-256 of a
 // block header, as `sv2_ffi_extended_channel_validate_share()` writes it) as that of a share
@@ -3217,10 +3231,43 @@ int32_t sv2_ffi_extended_channel_job_origin_custom_job(const struct Sv2FfiExtend
 // `ch` must be a live channel and `out` must be writable.
 int32_t sv2_ffi_extended_channel_id(const struct Sv2FfiExtendedChannel *ch, uint32_t *out);
 
+// The channel's active job, copied into a job object, which
+// `sv2_ffi_extended_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `ch` must be a live channel and `status` must be NULL or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_extended_channel_active_job_clone(const struct Sv2FfiExtendedChannel *ch,
+                                                                    int32_t *status);
+
+// The channel's future job `job_id`, copied into a job object, which
+// `sv2_ffi_extended_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `ch` must be a live channel and `status` must be NULL or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_extended_channel_future_job_clone(const struct Sv2FfiExtendedChannel *ch,
+                                                                    uint32_t job_id,
+                                                                    int32_t *status);
+
+// The channel's past job `job_id`, copied into a job object, which
+// `sv2_ffi_extended_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `ch` must be a live channel and `status` must be NULL or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_extended_channel_past_job_clone(const struct Sv2FfiExtendedChannel *ch,
+                                                                  uint32_t job_id,
+                                                                  int32_t *status);
+
 // Create a job factory, which tags the coinbase scriptSigs it builds
 // `Sv2/<pool tag>/<miner tag>/`.  Each tag is UTF-8, and an empty one is
-// left out, its `/` staying.  `version_rolling_allowed` only counts for
-// extended jobs, which a channel builds.  Returns NULL for a tag that is
+// left out, its `/` staying.  `version_rolling_allowed` is what the
+// extended jobs it builds say of version rolling; standard jobs always
+// allow it.  Returns NULL for a tag that is
 // not UTF-8 or a NULL tag with a length above 0.  Free with
 // `sv2_ffi_job_factory_free()`.
 //
@@ -3357,6 +3404,109 @@ int32_t sv2_ffi_job_factory_new_custom_job(const struct Sv2FfiJobFactory *f,
                                            uint8_t *buf,
                                            uint32_t cap,
                                            uint32_t *needed);
+
+// Build an extended job from `template`, as a channel does for its own:
+// committed to the template, to the reward outputs (as for
+// `sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix()`, with the same
+// obligation) and to the `extranonce_prefix_len` bytes at
+// `extranonce_prefix`, for the channel `channel_id` and a full extranonce
+// of `full_extranonce_size` bytes.  A future template gives a future job.
+// Any other needs the chain tip, whose `ntime_start` the job gets:
+// `prev_hash` (32 bytes), `nbits` and `ntime_start`, or a NULL `prev_hash`
+// for none.  The job's id is the factory's next.  Returns NULL with
+// `*status` set: `SV2_FFI_ERR_CH_COINBASE` for outputs that do not add up
+// or that the crate cannot read, for a template that is not a future one
+// without a chain tip, and for a coinbase too long for the job's message
+// (64 KiB on either side of the extranonce);
+// `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the
+// template's `coinbase_prefix`, the tags and the extranonce do not fit
+// the scriptSig.  Free the job with `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `f` must be a live factory, `prev_hash` must be NULL or point at 32
+// readable bytes, `extranonce_prefix` at `extranonce_prefix_len` readable
+// bytes (or be NULL for 0), `template` at a record whose byte fields
+// describe readable memory, `coinbase_reward_outputs` at
+// `coinbase_reward_outputs_len` readable bytes, and `status` must be NULL
+// or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_job_factory_new_extended_job(struct Sv2FfiJobFactory *f,
+                                                               uint32_t channel_id,
+                                                               const uint8_t *prev_hash,
+                                                               uint32_t nbits,
+                                                               uint32_t ntime_start,
+                                                               const uint8_t *extranonce_prefix,
+                                                               uint32_t extranonce_prefix_len,
+                                                               const struct Sv2FfiNewTemplate *template_,
+                                                               const uint8_t *coinbase_reward_outputs,
+                                                               uint32_t coinbase_reward_outputs_len,
+                                                               uint32_t full_extranonce_size,
+                                                               int32_t *status);
+
+// Build a standard job from `template`, as
+// `sv2_ffi_job_factory_new_extended_job()` builds an extended one: here
+// the extranonce prefix is the whole extranonce, and the job carries the
+// merkle root the crate computes with it.  Free the job with
+// `sv2_ffi_standard_job_free()`.
+//
+// # Safety
+// As `sv2_ffi_job_factory_new_extended_job()`.
+struct Sv2FfiStandardJob *sv2_ffi_job_factory_new_standard_job(struct Sv2FfiJobFactory *f,
+                                                               uint32_t channel_id,
+                                                               const uint8_t *prev_hash,
+                                                               uint32_t nbits,
+                                                               uint32_t ntime_start,
+                                                               const uint8_t *extranonce_prefix,
+                                                               uint32_t extranonce_prefix_len,
+                                                               const struct Sv2FfiNewTemplate *template_,
+                                                               const uint8_t *coinbase_reward_outputs,
+                                                               uint32_t coinbase_reward_outputs_len,
+                                                               int32_t *status);
+
+// Build an extended job from a SetCustomMiningJob, as a pool's channel
+// does for one it accepted: an active job with the message's
+// `ntime_start` and channel id, and the factory's next job id.  The
+// message is taken as validated, but for the length of its
+// `coinbase_prefix`: `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when it and
+// `full_extranonce_size` do not fit the scriptSig.
+// `SV2_FFI_ERR_CH_COINBASE` for outputs the crate cannot read, and for a
+// coinbase too long for the job's message.  Free the job with
+// `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `f` must be a live factory, `m` must point at a record whose byte
+// fields describe readable memory, `extranonce_prefix` at
+// `extranonce_prefix_len` readable bytes (or be NULL for 0), and `status`
+// must be NULL or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_job_factory_new_extended_job_from_custom_job(struct Sv2FfiJobFactory *f,
+                                                                               const struct Sv2FfiSetCustomMiningJob *m,
+                                                                               const uint8_t *extranonce_prefix,
+                                                                               uint32_t extranonce_prefix_len,
+                                                                               uint32_t full_extranonce_size,
+                                                                               int32_t *status);
+
+// Build an extended job from bytes the crate did not build, as a channel
+// does for `sv2_ffi_extended_channel_prebuilt_job()`: the bytes and fields
+// of `job` go into its NewExtendedMiningJob as given, with the factory's
+// next job id and what it says of version rolling.  Without an
+// `ntime_start` the job is a future one.  `SV2_FFI_ERR_CH_COINBASE` when
+// the bytes around `full_extranonce_size` zero bytes are no coinbase
+// transaction.  The crate allocates `full_extranonce_size` bytes to find
+// that out, before it checks anything: a size no extranonce has (above
+// `SV2_FFI_MAX_EXTRANONCE_LEN`) is the caller's to keep out.  Free the job
+// with `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `f` must be a live factory, `job` must point at a record whose byte
+// fields describe readable memory, `extranonce_prefix` at
+// `extranonce_prefix_len` readable bytes (or be NULL for 0), and `status`
+// must be NULL or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_job_factory_new_extended_job_from_prebuilt_job(struct Sv2FfiJobFactory *f,
+                                                                                 uint32_t channel_id,
+                                                                                 const uint8_t *extranonce_prefix,
+                                                                                 uint32_t extranonce_prefix_len,
+                                                                                 const struct Sv2FfiPrebuiltJob *job,
+                                                                                 uint32_t full_extranonce_size,
+                                                                                 int32_t *status);
 
 // Create a group channel for channels whose whole extranonce is
 // `full_extranonce_size` bytes, as a pool does.  `version_rolling_allowed`
@@ -3581,6 +3731,212 @@ int32_t sv2_ffi_group_channel_job_origin_template(const struct Sv2FfiGroupChanne
                                                   uint8_t *buf,
                                                   uint32_t cap,
                                                   uint32_t *needed);
+
+// The group's active job, copied into a job object: what
+// `sv2_ffi_extended_channel_on_group_channel_job()` and
+// `sv2_ffi_standard_channel_on_group_channel_job()` take for each member,
+// and `sv2_ffi_extended_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `ch` must be a live group channel and `status` must be NULL or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_group_channel_active_job_clone(const struct Sv2FfiGroupChannel *ch,
+                                                                 int32_t *status);
+
+// The group's future job `job_id`, copied into a job object: what
+// `sv2_ffi_extended_channel_on_group_channel_job()` and
+// `sv2_ffi_standard_channel_on_group_channel_job()` take for each member,
+// and `sv2_ffi_extended_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `ch` must be a live group channel and `status` must be NULL or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_group_channel_future_job_clone(const struct Sv2FfiGroupChannel *ch,
+                                                                 uint32_t job_id,
+                                                                 int32_t *status);
+
+// An extended job from its parts, as the crate's job factory puts one
+// together for a template: the NewTemplate it commits to, the extranonce
+// prefix of its channel, the outputs added to the template's (serialized
+// as for `sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix()`), the
+// coinbase bytes before and after the extranonce with their BIP141 data,
+// which a found block's coinbase is assembled from, and the
+// NewExtendedMiningJob to send, whose own coinbase bytes are without it.
+// Nothing checks that the parts agree: they are stored as given.  Returns
+// NULL with `*status` set: `SV2_FFI_ERR_CH_COINBASE` when the template's
+// outputs or the added ones cannot be read.  Free with
+// `sv2_ffi_extended_job_free()`.
+//
+// # Safety
+// `template` and `job_message` must point at records whose byte fields
+// describe readable memory, each of the four pointers at as many readable
+// bytes as its length says (or be NULL for 0), and `status` must be NULL
+// or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_extended_job_from_template(const struct Sv2FfiNewTemplate *template_,
+                                                             const uint8_t *extranonce_prefix,
+                                                             uint32_t extranonce_prefix_len,
+                                                             const uint8_t *additional_coinbase_outputs,
+                                                             uint32_t additional_coinbase_outputs_len,
+                                                             const uint8_t *coinbase_tx_prefix,
+                                                             uint32_t coinbase_tx_prefix_len,
+                                                             const uint8_t *coinbase_tx_suffix,
+                                                             uint32_t coinbase_tx_suffix_len,
+                                                             const struct Sv2FfiNewExtendedMiningJob *job_message,
+                                                             int32_t *status);
+
+// An extended job from its parts, for a SetCustomMiningJob: as
+// `sv2_ffi_extended_job_from_template()`, with the message in place of
+// the template, and `coinbase_outputs` all of the job's outputs.
+//
+// # Safety
+// As `sv2_ffi_extended_job_from_template()`, for `custom_job` as for
+// `template`.
+struct Sv2FfiExtendedJob *sv2_ffi_extended_job_from_custom_job(const struct Sv2FfiSetCustomMiningJob *custom_job,
+                                                               const uint8_t *extranonce_prefix,
+                                                               uint32_t extranonce_prefix_len,
+                                                               const uint8_t *coinbase_outputs,
+                                                               uint32_t coinbase_outputs_len,
+                                                               const uint8_t *coinbase_tx_prefix,
+                                                               uint32_t coinbase_tx_prefix_len,
+                                                               const uint8_t *coinbase_tx_suffix,
+                                                               uint32_t coinbase_tx_suffix_len,
+                                                               const struct Sv2FfiNewExtendedMiningJob *job_message,
+                                                               int32_t *status);
+
+// An extended job from bytes the crate did not build: the extranonce
+// prefix of its channel and the NewExtendedMiningJob to send.  The
+// message's coinbase bytes are also what a found block's coinbase is
+// assembled from, as they are, and the job has no outputs: the bytes are
+// not parsed.
+//
+// # Safety
+// `job_message` must point at a record whose byte fields describe
+// readable memory, `extranonce_prefix` at `extranonce_prefix_len` readable
+// bytes (or be NULL for 0), and `status` must be NULL or writable.
+struct Sv2FfiExtendedJob *sv2_ffi_extended_job_from_prebuilt_job(const uint8_t *extranonce_prefix,
+                                                                 uint32_t extranonce_prefix_len,
+                                                                 const struct Sv2FfiNewExtendedMiningJob *job_message,
+                                                                 int32_t *status);
+
+// Free an extended job object.
+//
+// # Safety
+// `job` must be NULL or a pointer one of the functions that hand out a
+// `Sv2FfiExtendedJob` returned, not freed before.
+void sv2_ffi_extended_job_free(struct Sv2FfiExtendedJob *job);
+
+// Copy the job into `*out`, writing its byte fields into `buf`, as
+// `sv2_ffi_extended_channel_active_job()` does for a channel's.
+//
+// # Safety
+// `job` must be a live job, `out` must be writable, `buf` must point at
+// `cap` writable bytes (or be NULL for 0), and `needed` must be NULL or
+// writable.
+int32_t sv2_ffi_extended_job_record(const struct Sv2FfiExtendedJob *job,
+                                    struct Sv2FfiServerExtendedJob *out,
+                                    uint8_t *buf,
+                                    uint32_t cap,
+                                    uint32_t *needed);
+
+// Give a future job its `ntime_start`, which makes it an active one.
+// Nothing is checked: the job takes the value as it is, also when it has
+// one already.
+//
+// # Safety
+// `job` must be a live job.
+int32_t sv2_ffi_extended_job_activate(struct Sv2FfiExtendedJob *job, uint32_t ntime_start);
+
+// Replace the extranonce prefix the job records with the `len` bytes at
+// `extranonce_prefix`.  A channel that is handed a group's job does this
+// with its own prefix (`_on_group_channel_job()`).
+//
+// # Safety
+// `job` must be a live job and `extranonce_prefix` must point at `len`
+// readable bytes, or be NULL when `len` is 0.
+int32_t sv2_ffi_extended_job_set_extranonce_prefix(struct Sv2FfiExtendedJob *job,
+                                                   const uint8_t *extranonce_prefix,
+                                                   uint32_t len);
+
+// The NewTemplate the job was built from, as
+// `sv2_ffi_extended_channel_job_origin_template()` gives it for a
+// channel's job: `SV2_FFI_ERR_CH_JOB_ORIGIN` for a job built from
+// anything else.
+//
+// # Safety
+// As `sv2_ffi_extended_job_record()`.
+int32_t sv2_ffi_extended_job_origin_template(const struct Sv2FfiExtendedJob *job,
+                                             struct Sv2FfiNewTemplate *out,
+                                             uint8_t *buf,
+                                             uint32_t cap,
+                                             uint32_t *needed);
+
+// The SetCustomMiningJob the job was built from, as
+// `sv2_ffi_extended_channel_job_origin_custom_job()` gives it for a
+// channel's job.
+//
+// # Safety
+// As `sv2_ffi_extended_job_record()`.
+int32_t sv2_ffi_extended_job_origin_custom_job(const struct Sv2FfiExtendedJob *job,
+                                               struct Sv2FfiSetCustomMiningJob *out,
+                                               uint8_t *buf,
+                                               uint32_t cap,
+                                               uint32_t *needed);
+
+// A standard job from its parts, as
+// `sv2_ffi_extended_job_from_template()`: here the coinbase bytes are
+// the ones around the whole extranonce, which is the prefix, and the
+// message is the NewMiningJob to send.
+//
+// # Safety
+// As `sv2_ffi_extended_job_from_template()`; `job_message` must be
+// readable.
+struct Sv2FfiStandardJob *sv2_ffi_standard_job_from_template(const struct Sv2FfiNewTemplate *template_,
+                                                             const uint8_t *extranonce_prefix,
+                                                             uint32_t extranonce_prefix_len,
+                                                             const uint8_t *additional_coinbase_outputs,
+                                                             uint32_t additional_coinbase_outputs_len,
+                                                             const uint8_t *coinbase_tx_prefix,
+                                                             uint32_t coinbase_tx_prefix_len,
+                                                             const uint8_t *coinbase_tx_suffix,
+                                                             uint32_t coinbase_tx_suffix_len,
+                                                             const struct Sv2FfiNewMiningJob *job_message,
+                                                             int32_t *status);
+
+// Free a standard job object.
+//
+// # Safety
+// `job` must be NULL or a pointer one of the functions that hand out a
+// `Sv2FfiStandardJob` returned, not freed before.
+void sv2_ffi_standard_job_free(struct Sv2FfiStandardJob *job);
+
+// Copy the job into `*out`, writing its byte fields into `buf`, as
+// `sv2_ffi_standard_channel_active_job()` does for a channel's.
+//
+// # Safety
+// As `sv2_ffi_extended_job_record()`.
+int32_t sv2_ffi_standard_job_record(const struct Sv2FfiStandardJob *job,
+                                    struct Sv2FfiServerStandardJob *out,
+                                    uint8_t *buf,
+                                    uint32_t cap,
+                                    uint32_t *needed);
+
+// As `sv2_ffi_extended_job_activate()`.
+//
+// # Safety
+// `job` must be a live job.
+int32_t sv2_ffi_standard_job_activate(struct Sv2FfiStandardJob *job, uint32_t ntime_start);
+
+// As `sv2_ffi_extended_job_origin_template()`.
+//
+// # Safety
+// As `sv2_ffi_extended_job_record()`.
+int32_t sv2_ffi_standard_job_origin_template(const struct Sv2FfiStandardJob *job,
+                                             struct Sv2FfiNewTemplate *out,
+                                             uint8_t *buf,
+                                             uint32_t cap,
+                                             uint32_t *needed);
 
 // Open a standard channel with `prefix`, an allocated one
 // (`sv2_ffi_extranonce_allocator_allocate_standard()`): the whole
@@ -3947,21 +4303,26 @@ int32_t sv2_ffi_standard_channel_on_new_template(struct Sv2FfiStandardChannel *c
 int32_t sv2_ffi_standard_channel_on_set_new_prev_hash(struct Sv2FfiStandardChannel *ch,
                                                       const struct Sv2FfiSetNewPrevHashTemplate *m);
 
-// Take the job `job_id` of `group`, its active job or one of its future
-// ones, as this channel's: for a job that is sent once to the group
-// channel, so that this channel can validate the shares on it.  The crate
-// turns it into the standard job of this channel, with its merkle root.
-// A group job that forbids version rolling does not restrict a standard
-// channel, whose jobs always allow it.
+// Take `job`, a copy of a group channel's job
+// (`sv2_ffi_group_channel_active_job_clone()`, `_future_job_clone()`), as
+// this channel's: for a job that is sent once to the group channel, so
+// that this channel can validate the shares on it.  The crate turns it
+// into the standard job of this channel, with its merkle root; `job` is
+// left as it is.  A group job that forbids version rolling does not
+// restrict a standard channel, whose jobs always allow it.
 // An active job whose `ntime_start` is below this channel's chain tip is
-// refused (`SV2_FFI_ERR_CH_NTIME_START`), leaving the channel unchanged.
-// `SV2_FFI_ERR_CH_JOB_ID` when the group has no such job.
+// refused (`SV2_FFI_ERR_CH_NTIME_START`), leaving the channel unchanged,
+// and so are a job built from a SetCustomMiningJob, which belongs to one
+// extended channel (`SV2_FFI_ERR_CH_JOB_ORIGIN`), and one whose coinbase
+// bytes give no merkle root around this channel's extranonce
+// (`SV2_FFI_ERR_CH_COINBASE`).  Nothing else of the job is checked: that
+// it is the one sent to the group this channel is in is the caller's to
+// see to.  A job with the id of one the channel has takes its place.
 //
 // # Safety
-// `ch` must be a live channel and `group` a live group channel.
+// `ch` must be a live channel and `job` a live job.
 int32_t sv2_ffi_standard_channel_on_group_channel_job(struct Sv2FfiStandardChannel *ch,
-                                                      const struct Sv2FfiGroupChannel *group,
-                                                      uint32_t job_id);
+                                                      const struct Sv2FfiExtendedJob *job);
 
 // Whether the channel remembers `hash` (32 bytes: the double SHA-256 of a
 // block header, as `sv2_ffi_standard_channel_validate_share()` writes it) as that of a share
@@ -4031,6 +4392,49 @@ int32_t sv2_ffi_standard_channel_job_origin_template(const struct Sv2FfiStandard
 // # Safety
 // `ch` must be a live channel and `out` must be writable.
 int32_t sv2_ffi_standard_channel_id(const struct Sv2FfiStandardChannel *ch, uint32_t *out);
+
+// The channel's active job, copied into a job object, which
+// `sv2_ffi_standard_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_standard_job_free()`.
+//
+// # Safety
+// `ch` must be a live channel and `status` must be NULL or writable.
+struct Sv2FfiStandardJob *sv2_ffi_standard_channel_active_job_clone(const struct Sv2FfiStandardChannel *ch,
+                                                                    int32_t *status);
+
+// The channel's future job `job_id`, copied into a job object, which
+// `sv2_ffi_standard_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_standard_job_free()`.
+//
+// # Safety
+// `ch` must be a live channel and `status` must be NULL or writable.
+struct Sv2FfiStandardJob *sv2_ffi_standard_channel_future_job_clone(const struct Sv2FfiStandardChannel *ch,
+                                                                    uint32_t job_id,
+                                                                    int32_t *status);
+
+// The channel's past job `job_id`, copied into a job object, which
+// `sv2_ffi_standard_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_standard_job_free()`.
+//
+// # Safety
+// `ch` must be a live channel and `status` must be NULL or writable.
+struct Sv2FfiStandardJob *sv2_ffi_standard_channel_past_job_clone(const struct Sv2FfiStandardChannel *ch,
+                                                                  uint32_t job_id,
+                                                                  int32_t *status);
+
+// The channel's stale job `job_id`, copied into a job object, which
+// `sv2_ffi_standard_job_record()` reads.  NULL with `*status`
+// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+// free it with `sv2_ffi_standard_job_free()`.
+//
+// # Safety
+// `ch` must be a live channel and `status` must be NULL or writable.
+struct Sv2FfiStandardJob *sv2_ffi_standard_channel_stale_job_clone(const struct Sv2FfiStandardChannel *ch,
+                                                                   uint32_t job_id,
+                                                                   int32_t *status);
 
 // The accepted-share hashes a server channel opened with
 // `expected_shares_per_minute` remembers before it refuses shares with

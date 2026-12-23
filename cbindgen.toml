@@ -23,9 +23,10 @@ after_includes = """
 /*
  * Memory
  *   Buffers belong to the caller.  The Rust allocations a caller holds are
- *   the objects of the _new() functions and the extranonce prefix objects
- *   (_allocate_extended(), _allocate_standard(), _from_wire()), each
- *   released with its _free():
+ *   the objects of the _new() functions, the extranonce prefix objects
+ *   (_allocate_extended(), _allocate_standard(), _from_wire()) and the job
+ *   objects (the factory's _new_*_job*(), _job_from_*(), _job_clone()),
+ *   each released with its _free():
  *   a Sv2FfiNoise per connection, and in the channels API an allocator,
  *   its prefix objects and a channel object per channel, which
  *   keeps the jobs it is given.

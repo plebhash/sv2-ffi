@@ -7,18 +7,20 @@ use bitcoin::hashes::Hash as _;
 use channels_sv2::extranonce_manager::AllocatedExtranoncePrefix;
 use channels_sv2::server::error::StandardChannelError;
 use channels_sv2::server::jobs::error::JobFactoryError;
+use channels_sv2::server::jobs::error::StandardJobError;
 use channels_sv2::server::standard::StandardChannel;
 use mining_sv2::SubmitSharesStandardOwned;
 
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
+use crate::channels::server::job::hand_out;
 use crate::channels::server::{
     accounting, chain_tip, hash_out, le_target, origin_template_out, outputs, prebuilt, share_status, standard_job_out,
-    tag, user_identity, Sv2FfiBlockFound, Sv2FfiGroupChannel, Sv2FfiServerStandardJob,
+    tag, user_identity, Sv2FfiBlockFound, Sv2FfiExtendedJob, Sv2FfiServerStandardJob, Sv2FfiStandardJob,
 };
 use crate::channels::{
     take_allocated, Sv2FfiChannelOpen, Sv2FfiExtranoncePrefix, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
     SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID,
-    SV2_FFI_ERR_CH_MAX_TARGET, SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_NTIME_START,
+    SV2_FFI_ERR_CH_JOB_ORIGIN, SV2_FFI_ERR_CH_MAX_TARGET, SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_NTIME_START,
     SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE, SV2_FFI_ERR_CH_TARGET,
 };
 use crate::ffi::{guard, input, obj, obj_mut, output, ret, Sv2FfiBytes};
@@ -48,7 +50,11 @@ fn err(e: StandardChannelError) -> i32 {
         | StandardChannelError::JobFactoryError(JobFactoryError::ScriptSigSizeTooLarge) => {
             SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE
         }
-        StandardChannelError::JobFactoryError(_) | StandardChannelError::StandardJobError(_) => SV2_FFI_ERR_CH_COINBASE,
+        StandardChannelError::StandardJobError(StandardJobError::InvalidJobOrigin) => SV2_FFI_ERR_CH_JOB_ORIGIN,
+        StandardChannelError::JobFactoryError(_)
+        | StandardChannelError::StandardJobError(
+            StandardJobError::FailedToDeserializeCoinbaseOutputs | StandardJobError::FailedToCalculateMerkleRoot,
+        ) => SV2_FFI_ERR_CH_COINBASE,
     }
 }
 
@@ -926,30 +932,34 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_on_set_new_prev_hash(
     })
 }
 
-/// Take the job `job_id` of `group`, its active job or one of its future
-/// ones, as this channel's: for a job that is sent once to the group
-/// channel, so that this channel can validate the shares on it.  The crate
-/// turns it into the standard job of this channel, with its merkle root.
-/// A group job that forbids version rolling does not restrict a standard
-/// channel, whose jobs always allow it.
+/// Take `job`, a copy of a group channel's job
+/// (`sv2_ffi_group_channel_active_job_clone()`, `_future_job_clone()`), as
+/// this channel's: for a job that is sent once to the group channel, so
+/// that this channel can validate the shares on it.  The crate turns it
+/// into the standard job of this channel, with its merkle root; `job` is
+/// left as it is.  A group job that forbids version rolling does not
+/// restrict a standard channel, whose jobs always allow it.
 /// An active job whose `ntime_start` is below this channel's chain tip is
-/// refused (`SV2_FFI_ERR_CH_NTIME_START`), leaving the channel unchanged.
-/// `SV2_FFI_ERR_CH_JOB_ID` when the group has no such job.
+/// refused (`SV2_FFI_ERR_CH_NTIME_START`), leaving the channel unchanged,
+/// and so are a job built from a SetCustomMiningJob, which belongs to one
+/// extended channel (`SV2_FFI_ERR_CH_JOB_ORIGIN`), and one whose coinbase
+/// bytes give no merkle root around this channel's extranonce
+/// (`SV2_FFI_ERR_CH_COINBASE`).  Nothing else of the job is checked: that
+/// it is the one sent to the group this channel is in is the caller's to
+/// see to.  A job with the id of one the channel has takes its place.
 ///
 /// # Safety
-/// `ch` must be a live channel and `group` a live group channel.
+/// `ch` must be a live channel and `job` a live job.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_standard_channel_on_group_channel_job(
     ch: *mut Sv2FfiStandardChannel,
-    group: *const Sv2FfiGroupChannel,
-    job_id: u32,
+    job: *const Sv2FfiExtendedJob,
 ) -> i32 {
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
             // SAFETY: forwarded to the caller
-            let (ch, group) = unsafe { (obj_mut(ch)?, obj(group)?) };
-            let job = group.job(job_id).ok_or(SV2_FFI_ERR_CH_JOB_ID)?.clone();
-            ch.inner.on_group_channel_job(job).map_err(err)?;
+            let (ch, job) = unsafe { (obj_mut(ch)?, obj(job)?) };
+            ch.inner.on_group_channel_job(job.inner.clone()).map_err(err)?;
             Ok(SV2_FFI_OK)
         })())
     })
@@ -1118,4 +1128,94 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_id(ch: *const Sv2FfiStandardCh
             Ok(SV2_FFI_OK)
         })())
     })
+}
+
+/// A copy of a job of the channel as an object, or NULL with `*status`
+/// `SV2_FFI_ERR_CH_JOB_ID` when it has none.
+///
+/// # Safety
+/// `ch` must be a live channel and `status` must be NULL or writable.
+unsafe fn job_clone(
+    job: impl FnOnce(&StandardChannel) -> Option<&channels_sv2::server::jobs::standard::StandardJob>,
+    ch: *const Sv2FfiStandardChannel,
+    status: *mut i32,
+) -> *mut Sv2FfiStandardJob {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
+    guard(core::ptr::null_mut(), || {
+        // SAFETY: forwarded to the caller
+        let r = unsafe { obj(ch) }.and_then(|ch| {
+            let inner = job(&ch.inner).ok_or(SV2_FFI_ERR_CH_JOB_ID)?.clone();
+            Ok(Sv2FfiStandardJob { inner })
+        });
+        // SAFETY: forwarded to the caller
+        unsafe { hand_out(r, status) }
+    })
+}
+
+/// The channel's active job, copied into a job object, which
+/// `sv2_ffi_standard_job_record()` reads.  NULL with `*status`
+/// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+/// free it with `sv2_ffi_standard_job_free()`.
+///
+/// # Safety
+/// `ch` must be a live channel and `status` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_active_job_clone(
+    ch: *const Sv2FfiStandardChannel,
+    status: *mut i32,
+) -> *mut Sv2FfiStandardJob {
+    // SAFETY: forwarded to the caller
+    unsafe { job_clone(|ch| ch.get_active_job(), ch, status) }
+}
+
+/// The channel's future job `job_id`, copied into a job object, which
+/// `sv2_ffi_standard_job_record()` reads.  NULL with `*status`
+/// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+/// free it with `sv2_ffi_standard_job_free()`.
+///
+/// # Safety
+/// `ch` must be a live channel and `status` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_future_job_clone(
+    ch: *const Sv2FfiStandardChannel,
+    job_id: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiStandardJob {
+    // SAFETY: forwarded to the caller
+    unsafe { job_clone(|ch| ch.get_future_job(job_id), ch, status) }
+}
+
+/// The channel's past job `job_id`, copied into a job object, which
+/// `sv2_ffi_standard_job_record()` reads.  NULL with `*status`
+/// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+/// free it with `sv2_ffi_standard_job_free()`.
+///
+/// # Safety
+/// `ch` must be a live channel and `status` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_past_job_clone(
+    ch: *const Sv2FfiStandardChannel,
+    job_id: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiStandardJob {
+    // SAFETY: forwarded to the caller
+    unsafe { job_clone(|ch| ch.get_past_job(job_id), ch, status) }
+}
+
+/// The channel's stale job `job_id`, copied into a job object, which
+/// `sv2_ffi_standard_job_record()` reads.  NULL with `*status`
+/// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+/// free it with `sv2_ffi_standard_job_free()`.
+///
+/// # Safety
+/// `ch` must be a live channel and `status` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_stale_job_clone(
+    ch: *const Sv2FfiStandardChannel,
+    job_id: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiStandardJob {
+    // SAFETY: forwarded to the caller
+    unsafe { job_clone(|ch| ch.get_stale_job(job_id), ch, status) }
 }

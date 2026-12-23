@@ -1,16 +1,19 @@
 //! `channels_sv2::server::jobs::factory::JobFactory`, for what an
 //! application builds with it on its own: a Job Declaration Client's
-//! DeclareMiningJob and SetCustomMiningJob.  The jobs of a channel are the
-//! channel's to build.
+//! DeclareMiningJob and SetCustomMiningJob, and jobs as objects.  A
+//! channel has a factory of its own for the jobs it builds.
 
 use binary_sv2::B0255Owned;
 use channels_sv2::server::jobs::error::JobFactoryError;
 use channels_sv2::server::jobs::factory::JobFactory;
 
-use crate::channels::server::{chain_tip, custom_job_out, outputs, tag};
+use crate::channels::server::job::hand_out;
+use crate::channels::server::{
+    chain_tip, custom_job_out, outputs, prebuilt, tag, Sv2FfiExtendedJob, Sv2FfiPrebuiltJob, Sv2FfiStandardJob,
+};
 use crate::channels::{SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE};
 use crate::ffi::{guard, input, obj, obj_mut, output, ret, Sv2FfiBytes};
-use crate::messages::{owned_new_template, Sv2FfiNewTemplate, Sv2FfiSetCustomMiningJob};
+use crate::messages::{owned_new_template, owned_set_custom_mining_job, Sv2FfiNewTemplate, Sv2FfiSetCustomMiningJob};
 use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW};
 
 /// One job factory.  Opaque to C.
@@ -37,8 +40,9 @@ fn err(e: JobFactoryError) -> i32 {
 
 /// Create a job factory, which tags the coinbase scriptSigs it builds
 /// `Sv2/<pool tag>/<miner tag>/`.  Each tag is UTF-8, and an empty one is
-/// left out, its `/` staying.  `version_rolling_allowed` only counts for
-/// extended jobs, which a channel builds.  Returns NULL for a tag that is
+/// left out, its `/` staying.  `version_rolling_allowed` is what the
+/// extended jobs it builds say of version rolling; standard jobs always
+/// allow it.  Returns NULL for a tag that is
 /// not UTF-8 or a NULL tag with a length above 0.  Free with
 /// `sv2_ffi_job_factory_free()`.
 ///
@@ -324,5 +328,235 @@ pub unsafe extern "C" fn sv2_ffi_job_factory_new_custom_job(
                 .map_err(err)?;
             custom_job_out(&job, out, buf, needed)
         })())
+    })
+}
+
+/// The chain tip a job is built under, or none for a NULL `prev_hash`.
+///
+/// # Safety
+/// `prev_hash` must be NULL or point at 32 readable bytes.
+unsafe fn tip(
+    prev_hash: *const u8,
+    nbits: u32,
+    ntime_start: u32,
+) -> Result<Option<channels_sv2::chain_tip::ChainTip>, i32> {
+    if prev_hash.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: forwarded to the caller
+    Ok(Some(unsafe { chain_tip(prev_hash, nbits, ntime_start)? }))
+}
+
+/// Build an extended job from `template`, as a channel does for its own:
+/// committed to the template, to the reward outputs (as for
+/// `sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix()`, with the same
+/// obligation) and to the `extranonce_prefix_len` bytes at
+/// `extranonce_prefix`, for the channel `channel_id` and a full extranonce
+/// of `full_extranonce_size` bytes.  A future template gives a future job.
+/// Any other needs the chain tip, whose `ntime_start` the job gets:
+/// `prev_hash` (32 bytes), `nbits` and `ntime_start`, or a NULL `prev_hash`
+/// for none.  The job's id is the factory's next.  Returns NULL with
+/// `*status` set: `SV2_FFI_ERR_CH_COINBASE` for outputs that do not add up
+/// or that the crate cannot read, for a template that is not a future one
+/// without a chain tip, and for a coinbase too long for the job's message
+/// (64 KiB on either side of the extranonce);
+/// `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the
+/// template's `coinbase_prefix`, the tags and the extranonce do not fit
+/// the scriptSig.  Free the job with `sv2_ffi_extended_job_free()`.
+///
+/// # Safety
+/// `f` must be a live factory, `prev_hash` must be NULL or point at 32
+/// readable bytes, `extranonce_prefix` at `extranonce_prefix_len` readable
+/// bytes (or be NULL for 0), `template` at a record whose byte fields
+/// describe readable memory, `coinbase_reward_outputs` at
+/// `coinbase_reward_outputs_len` readable bytes, and `status` must be NULL
+/// or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_job_factory_new_extended_job(
+    f: *mut Sv2FfiJobFactory,
+    channel_id: u32,
+    prev_hash: *const u8,
+    nbits: u32,
+    ntime_start: u32,
+    extranonce_prefix: *const u8,
+    extranonce_prefix_len: u32,
+    template: *const Sv2FfiNewTemplate,
+    coinbase_reward_outputs: *const u8,
+    coinbase_reward_outputs_len: u32,
+    full_extranonce_size: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiExtendedJob {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
+    guard(core::ptr::null_mut(), || {
+        let r = (|| {
+            // SAFETY: forwarded to the caller
+            let (f, tip, prefix, template, reward) = unsafe {
+                (
+                    obj_mut(f)?,
+                    tip(prev_hash, nbits, ntime_start)?,
+                    input(extranonce_prefix, extranonce_prefix_len as usize)?,
+                    owned_new_template(template)?,
+                    outputs(coinbase_reward_outputs, coinbase_reward_outputs_len)?,
+                )
+            };
+            let inner = f
+                .inner
+                .new_extended_job(
+                    channel_id,
+                    tip,
+                    prefix.to_vec(),
+                    template,
+                    reward,
+                    full_extranonce_size as usize,
+                )
+                .map_err(err)?;
+            Ok(Sv2FfiExtendedJob { inner })
+        })();
+        // SAFETY: forwarded to the caller
+        unsafe { hand_out(r, status) }
+    })
+}
+
+/// Build a standard job from `template`, as
+/// `sv2_ffi_job_factory_new_extended_job()` builds an extended one: here
+/// the extranonce prefix is the whole extranonce, and the job carries the
+/// merkle root the crate computes with it.  Free the job with
+/// `sv2_ffi_standard_job_free()`.
+///
+/// # Safety
+/// As `sv2_ffi_job_factory_new_extended_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_job_factory_new_standard_job(
+    f: *mut Sv2FfiJobFactory,
+    channel_id: u32,
+    prev_hash: *const u8,
+    nbits: u32,
+    ntime_start: u32,
+    extranonce_prefix: *const u8,
+    extranonce_prefix_len: u32,
+    template: *const Sv2FfiNewTemplate,
+    coinbase_reward_outputs: *const u8,
+    coinbase_reward_outputs_len: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiStandardJob {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
+    guard(core::ptr::null_mut(), || {
+        let r = (|| {
+            // SAFETY: forwarded to the caller
+            let (f, tip, prefix, template, reward) = unsafe {
+                (
+                    obj_mut(f)?,
+                    tip(prev_hash, nbits, ntime_start)?,
+                    input(extranonce_prefix, extranonce_prefix_len as usize)?,
+                    owned_new_template(template)?,
+                    outputs(coinbase_reward_outputs, coinbase_reward_outputs_len)?,
+                )
+            };
+            let inner = f
+                .inner
+                .new_standard_job(channel_id, tip, prefix.to_vec(), template, reward)
+                .map_err(err)?;
+            Ok(Sv2FfiStandardJob { inner })
+        })();
+        // SAFETY: forwarded to the caller
+        unsafe { hand_out(r, status) }
+    })
+}
+
+/// Build an extended job from a SetCustomMiningJob, as a pool's channel
+/// does for one it accepted: an active job with the message's
+/// `ntime_start` and channel id, and the factory's next job id.  The
+/// message is taken as validated, but for the length of its
+/// `coinbase_prefix`: `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when it and
+/// `full_extranonce_size` do not fit the scriptSig.
+/// `SV2_FFI_ERR_CH_COINBASE` for outputs the crate cannot read, and for a
+/// coinbase too long for the job's message.  Free the job with
+/// `sv2_ffi_extended_job_free()`.
+///
+/// # Safety
+/// `f` must be a live factory, `m` must point at a record whose byte
+/// fields describe readable memory, `extranonce_prefix` at
+/// `extranonce_prefix_len` readable bytes (or be NULL for 0), and `status`
+/// must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_job_factory_new_extended_job_from_custom_job(
+    f: *mut Sv2FfiJobFactory,
+    m: *const Sv2FfiSetCustomMiningJob,
+    extranonce_prefix: *const u8,
+    extranonce_prefix_len: u32,
+    full_extranonce_size: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiExtendedJob {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
+    guard(core::ptr::null_mut(), || {
+        let r = (|| {
+            // SAFETY: forwarded to the caller
+            let (f, m, prefix) = unsafe {
+                (
+                    obj_mut(f)?,
+                    owned_set_custom_mining_job(m)?,
+                    input(extranonce_prefix, extranonce_prefix_len as usize)?,
+                )
+            };
+            let inner = f
+                .inner
+                .new_extended_job_from_custom_job(m, prefix.to_vec(), full_extranonce_size as usize)
+                .map_err(err)?;
+            Ok(Sv2FfiExtendedJob { inner })
+        })();
+        // SAFETY: forwarded to the caller
+        unsafe { hand_out(r, status) }
+    })
+}
+
+/// Build an extended job from bytes the crate did not build, as a channel
+/// does for `sv2_ffi_extended_channel_prebuilt_job()`: the bytes and fields
+/// of `job` go into its NewExtendedMiningJob as given, with the factory's
+/// next job id and what it says of version rolling.  Without an
+/// `ntime_start` the job is a future one.  `SV2_FFI_ERR_CH_COINBASE` when
+/// the bytes around `full_extranonce_size` zero bytes are no coinbase
+/// transaction.  The crate allocates `full_extranonce_size` bytes to find
+/// that out, before it checks anything: a size no extranonce has (above
+/// `SV2_FFI_MAX_EXTRANONCE_LEN`) is the caller's to keep out.  Free the job
+/// with `sv2_ffi_extended_job_free()`.
+///
+/// # Safety
+/// `f` must be a live factory, `job` must point at a record whose byte
+/// fields describe readable memory, `extranonce_prefix` at
+/// `extranonce_prefix_len` readable bytes (or be NULL for 0), and `status`
+/// must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_job_factory_new_extended_job_from_prebuilt_job(
+    f: *mut Sv2FfiJobFactory,
+    channel_id: u32,
+    extranonce_prefix: *const u8,
+    extranonce_prefix_len: u32,
+    job: *const Sv2FfiPrebuiltJob,
+    full_extranonce_size: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiExtendedJob {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
+    guard(core::ptr::null_mut(), || {
+        let r = (|| {
+            // SAFETY: forwarded to the caller
+            let (f, prefix, job) = unsafe {
+                (
+                    obj_mut(f)?,
+                    input(extranonce_prefix, extranonce_prefix_len as usize)?,
+                    prebuilt(job)?,
+                )
+            };
+            let inner = f
+                .inner
+                .new_extended_job_from_prebuilt_job(channel_id, prefix.to_vec(), job, full_extranonce_size as usize)
+                .map_err(err)?;
+            Ok(Sv2FfiExtendedJob { inner })
+        })();
+        // SAFETY: forwarded to the caller
+        unsafe { hand_out(r, status) }
     })
 }

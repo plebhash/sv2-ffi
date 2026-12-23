@@ -335,8 +335,29 @@ fuzz_target!(|data: &[u8]| {
                 }
                 5 => {
                     let id = inp.byte().unwrap_or(0) as u32 % 8;
-                    ok(sv2_ffi_extended_channel_on_group_channel_job(ext, grp, id));
-                    ok(sv2_ffi_standard_channel_on_group_channel_job(std, grp, id));
+                    // a copy of the group's job, or of the channel's own,
+                    // handed to the members as it is and after a change
+                    let mut st = 0;
+                    let job = match id % 4 {
+                        0 => sv2_ffi_group_channel_active_job_clone(grp, &mut st),
+                        1 => sv2_ffi_extended_channel_active_job_clone(ext, &mut st),
+                        2 => sv2_ffi_extended_channel_past_job_clone(ext, id, &mut st),
+                        _ => sv2_ffi_group_channel_future_job_clone(grp, id, &mut st),
+                    };
+                    ok(st);
+                    ok(sv2_ffi_extended_channel_on_group_channel_job(ext, job));
+                    ok(sv2_ffi_standard_channel_on_group_channel_job(std, job));
+                    if id & 4 != 0 {
+                        ok(sv2_ffi_extended_job_activate(job, 1_700_000_000 + id));
+                        ok(sv2_ffi_extended_job_set_extranonce_prefix(
+                            job,
+                            [id as u8; 3].as_ptr(),
+                            3,
+                        ));
+                        ok(sv2_ffi_extended_channel_on_group_channel_job(ext, job));
+                        ok(sv2_ffi_standard_channel_on_group_channel_job(std, job));
+                    }
+                    sv2_ffi_extended_job_free(job);
                 }
                 6 => {
                     ok(prefix::with(prefix::extended(a, 4), |p| {

@@ -242,6 +242,123 @@ fuzz_target!(|data: &[u8]| {
                 ok(r);
                 // a job the factory built fits the scriptSig
                 assert!(r != SV2_FFI_OK || job.coinbase_prefix.len + full <= SV2_FFI_MAX_SCRIPT_SIG_SIZE as u32);
+                // the jobs the factory builds as objects, each read back,
+                // changed and read again
+                let tip = [0x31u8; 32];
+                let tip = if kind & 8 != 0 { tip.as_ptr() } else { core::ptr::null() };
+                let pfx = [0xaau8; 32];
+                let pfx_len = full.min(32);
+                let mut status = 0;
+                let mut rec: Sv2FfiServerExtendedJob = core::mem::zeroed();
+                let mut origin: Sv2FfiNewTemplate = core::mem::zeroed();
+                let extended = [
+                    sv2_ffi_job_factory_new_extended_job(
+                        f,
+                        1,
+                        tip,
+                        0x1d00_ffff,
+                        1_700_000_000,
+                        pfx.as_ptr(),
+                        pfx_len,
+                        &t,
+                        reward.as_ptr(),
+                        reward.len() as u32,
+                        full,
+                        &mut status,
+                    ),
+                    if r == SV2_FFI_OK {
+                        sv2_ffi_job_factory_new_extended_job_from_custom_job(
+                            f,
+                            &job,
+                            pfx.as_ptr(),
+                            pfx_len,
+                            full,
+                            &mut status,
+                        )
+                    } else {
+                        core::ptr::null_mut()
+                    },
+                    sv2_ffi_job_factory_new_extended_job_from_prebuilt_job(
+                        f,
+                        1,
+                        pfx.as_ptr(),
+                        pfx_len,
+                        &Sv2FfiPrebuiltJob {
+                            has_ntime_start: kind & 4 != 0,
+                            ntime_start: 1_700_000_000,
+                            version: 0x2000_0000,
+                            coinbase_tx_prefix: input::view(&p[..(pl as usize).min(512)]),
+                            coinbase_tx_suffix: input::view(&s[..(sl as usize).min(512)]),
+                            merkle_path: input::view(&[]),
+                        },
+                        full,
+                        &mut status,
+                    ),
+                ];
+                ok(status);
+                for e in extended {
+                    for _ in 0..2 {
+                        ok(sv2_ffi_extended_job_record(
+                            e,
+                            &mut rec,
+                            buf.as_mut_ptr(),
+                            512,
+                            &mut needed,
+                        ));
+                        ok(sv2_ffi_extended_job_origin_template(
+                            e,
+                            &mut origin,
+                            p.as_mut_ptr(),
+                            512,
+                            &mut needed,
+                        ));
+                        ok(sv2_ffi_extended_job_origin_custom_job(
+                            e,
+                            &mut job,
+                            s.as_mut_ptr(),
+                            512,
+                            &mut needed,
+                        ));
+                        ok(sv2_ffi_extended_job_activate(e, inp.u32()));
+                        ok(sv2_ffi_extended_job_set_extranonce_prefix(
+                            e,
+                            outputs.as_ptr(),
+                            outputs.len() as u32,
+                        ));
+                    }
+                    sv2_ffi_extended_job_free(e);
+                }
+                let sj = sv2_ffi_job_factory_new_standard_job(
+                    f,
+                    1,
+                    tip,
+                    0x1d00_ffff,
+                    1_700_000_000,
+                    pfx.as_ptr(),
+                    pfx_len,
+                    &t,
+                    reward.as_ptr(),
+                    reward.len() as u32,
+                    &mut status,
+                );
+                ok(status);
+                let mut srec: Sv2FfiServerStandardJob = core::mem::zeroed();
+                ok(sv2_ffi_standard_job_record(
+                    sj,
+                    &mut srec,
+                    buf.as_mut_ptr(),
+                    512,
+                    &mut needed,
+                ));
+                ok(sv2_ffi_standard_job_activate(sj, inp.u32()));
+                ok(sv2_ffi_standard_job_origin_template(
+                    sj,
+                    &mut origin,
+                    p.as_mut_ptr(),
+                    512,
+                    &mut needed,
+                ));
+                sv2_ffi_standard_job_free(sj);
                 sv2_ffi_job_factory_free(f);
             }
             _ => {

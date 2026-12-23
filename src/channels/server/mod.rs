@@ -29,11 +29,13 @@ use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_OK};
 pub mod extended;
 pub mod factory;
 pub mod group;
+pub mod job;
 pub mod standard;
 
 pub use extended::*;
 pub use factory::*;
 pub use group::*;
+pub use job::*;
 pub use standard::*;
 
 /// `origin` of a server job: built by the crate from a NewTemplate

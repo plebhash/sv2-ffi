@@ -86,8 +86,8 @@ pub const SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE: i32 = -40;
 pub const SV2_FFI_ERR_CH_VERSION_ROLLING: i32 = -41;
 /// A channel whose full extranonce size is not the group channel's
 pub const SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE: i32 = -42;
-/// The job was not built from what was asked for: its `origin` says what
-/// it was built from
+/// The job was not built from what was asked for, or from what the call
+/// takes: its `origin` says what it was built from
 pub const SV2_FFI_ERR_CH_JOB_ORIGIN: i32 = -43;
 
 /// The share is invalid for another reason: "invalid-share"

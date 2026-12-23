@@ -12,8 +12,10 @@ use channels_sv2::server::jobs::error::JobFactoryError;
 use channels_sv2::server::jobs::extended::ExtendedJob;
 
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
+use crate::channels::server::job::hand_out;
 use crate::channels::server::{
-    chain_tip, extended_job_out, origin_template_out, outputs, prebuilt, tag, Sv2FfiServerExtendedJob,
+    chain_tip, extended_job_out, origin_template_out, outputs, prebuilt, tag, Sv2FfiExtendedJob,
+    Sv2FfiServerExtendedJob,
 };
 use crate::channels::{
     Sv2FfiPrebuiltJob, SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE,
@@ -32,7 +34,7 @@ pub struct Sv2FfiGroupChannel {
 
 impl Sv2FfiGroupChannel {
     /// The group's active job or one of its future ones, by id.
-    pub(crate) fn job(&self, job_id: u32) -> Option<&ExtendedJob> {
+    fn job(&self, job_id: u32) -> Option<&ExtendedJob> {
         self.inner
             .get_active_job()
             .filter(|job| job.get_job_id() == job_id)
@@ -604,4 +606,64 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_job_origin_template(
             )
         })())
     })
+}
+
+/// A copy of a job of the channel as an object, or NULL with `*status`
+/// `SV2_FFI_ERR_CH_JOB_ID` when it has none.
+///
+/// # Safety
+/// `ch` must be a live group channel and `status` must be NULL or writable.
+unsafe fn job_clone(
+    job: impl FnOnce(&GroupChannel) -> Option<&ExtendedJob>,
+    ch: *const Sv2FfiGroupChannel,
+    status: *mut i32,
+) -> *mut Sv2FfiExtendedJob {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
+    guard(core::ptr::null_mut(), || {
+        // SAFETY: forwarded to the caller
+        let r = unsafe { obj(ch) }.and_then(|ch| {
+            let inner = job(&ch.inner).ok_or(SV2_FFI_ERR_CH_JOB_ID)?.clone();
+            Ok(Sv2FfiExtendedJob { inner })
+        });
+        // SAFETY: forwarded to the caller
+        unsafe { hand_out(r, status) }
+    })
+}
+
+/// The group's active job, copied into a job object: what
+/// `sv2_ffi_extended_channel_on_group_channel_job()` and
+/// `sv2_ffi_standard_channel_on_group_channel_job()` take for each member,
+/// and `sv2_ffi_extended_job_record()` reads.  NULL with `*status`
+/// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+/// free it with `sv2_ffi_extended_job_free()`.
+///
+/// # Safety
+/// `ch` must be a live group channel and `status` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_group_channel_active_job_clone(
+    ch: *const Sv2FfiGroupChannel,
+    status: *mut i32,
+) -> *mut Sv2FfiExtendedJob {
+    // SAFETY: forwarded to the caller
+    unsafe { job_clone(|ch| ch.get_active_job(), ch, status) }
+}
+
+/// The group's future job `job_id`, copied into a job object: what
+/// `sv2_ffi_extended_channel_on_group_channel_job()` and
+/// `sv2_ffi_standard_channel_on_group_channel_job()` take for each member,
+/// and `sv2_ffi_extended_job_record()` reads.  NULL with `*status`
+/// `SV2_FFI_ERR_CH_JOB_ID` when there is none.  The copy is the caller's:
+/// free it with `sv2_ffi_extended_job_free()`.
+///
+/// # Safety
+/// `ch` must be a live group channel and `status` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_group_channel_future_job_clone(
+    ch: *const Sv2FfiGroupChannel,
+    job_id: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiExtendedJob {
+    // SAFETY: forwarded to the caller
+    unsafe { job_clone(|ch| ch.get_future_job(job_id), ch, status) }
 }

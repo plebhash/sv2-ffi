@@ -752,6 +752,40 @@ static int32_t std_prebuilt(struct Sv2FfiStandardChannel *ch, const Sv2FfiPrebui
 	return r;
 }
 
+// A copy of the group's job `job_id`, its active job or one of its future
+// ones, as an object.
+static struct Sv2FfiExtendedJob *group_job_clone(const struct Sv2FfiGroupChannel *grp, uint32_t job_id, int32_t *status) {
+	struct Sv2FfiExtendedJob *job = sv2_ffi_group_channel_future_job_clone(grp, job_id, status);
+	Sv2FfiServerExtendedJob rec;
+	uint8_t buf[1024];
+	if (job || *status != SV2_FFI_ERR_CH_JOB_ID) return job;
+	job = sv2_ffi_group_channel_active_job_clone(grp, status);
+	if (job && (sv2_ffi_extended_job_record(job, &rec, buf, sizeof(buf), NULL) != SV2_FFI_OK || rec.job_id != job_id)) {
+		sv2_ffi_extended_job_free(job);
+		job = NULL;
+		*status = SV2_FFI_ERR_CH_JOB_ID;
+	}
+	return job;
+}
+
+// What a server does with a job it sent to a group channel: hand a copy to
+// each member.
+static int32_t ext_group_job(struct Sv2FfiExtendedChannel *ch, const struct Sv2FfiGroupChannel *grp, uint32_t job_id) {
+	int32_t status = 99;
+	struct Sv2FfiExtendedJob *job = group_job_clone(grp, job_id, &status);
+	if (job) status = sv2_ffi_extended_channel_on_group_channel_job(ch, job);
+	sv2_ffi_extended_job_free(job);
+	return status;
+}
+
+static int32_t std_group_job(struct Sv2FfiStandardChannel *ch, const struct Sv2FfiGroupChannel *grp, uint32_t job_id) {
+	int32_t status = 99;
+	struct Sv2FfiExtendedJob *job = group_job_clone(grp, job_id, &status);
+	if (job) status = sv2_ffi_standard_channel_on_group_channel_job(ch, job);
+	sv2_ffi_extended_job_free(job);
+	return status;
+}
+
 // What a miner does: open a client channel with the prefix bytes of the
 // Success message, here `cli_pfx`.
 static Sv2FfiBytes cli_pfx;
@@ -2046,12 +2080,44 @@ static void test_template_jobs(void) {
 	}
 	CHECK_EQ(sv2_ffi_group_channel_active_job(NULL, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_group_channel_future_job(grp, group_job + 9, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
-	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, grp, group_job), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(std, grp, group_job), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, grp, group_job + 9), SV2_FFI_ERR_CH_JOB_ID);
-	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, NULL, group_job), SV2_FFI_ERR_INVALID);
-	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(NULL, grp, group_job), SV2_FFI_ERR_INVALID);
-	CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(std, NULL, group_job), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(ext_group_job(ext, grp, group_job), SV2_FFI_OK);
+	CHECK_EQ(std_group_job(std, grp, group_job), SV2_FFI_OK);
+	CHECK_EQ(ext_group_job(ext, grp, group_job + 9), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(ext_group_job(ext, NULL, group_job), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(ext_group_job(NULL, grp, group_job), SV2_FFI_ERR_INVALID);
+	{
+		// a copy of a channel's job is the caller's, and reads as the job
+		Sv2FfiServerExtendedJob copy;
+		uint8_t copy_buf[1024];
+		int32_t st = 99;
+		struct Sv2FfiExtendedJob *c = sv2_ffi_extended_channel_active_job_clone(ext, &st);
+
+		CHECK(c != NULL);
+		CHECK_EQ(st, SV2_FFI_OK);
+		CHECK_EQ(sv2_ffi_extended_job_record(c, &copy, copy_buf, sizeof(copy_buf), NULL), SV2_FFI_OK);
+		CHECK_EQ(copy.job_id, group_job);
+		// what is done to it does not reach the channel
+		CHECK_EQ(sv2_ffi_extended_job_activate(c, 1), SV2_FFI_OK);
+		CHECK_EQ(sv2_ffi_extended_channel_active_job(ext, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+		CHECK(job.ntime_start != 1);
+		sv2_ffi_extended_job_free(c);
+		CHECK(sv2_ffi_extended_channel_active_job_clone(NULL, &st) == NULL);
+		CHECK_EQ(st, SV2_FFI_ERR_INVALID);
+		CHECK(sv2_ffi_extended_channel_future_job_clone(ext, 7777, &st) == NULL);
+		CHECK_EQ(st, SV2_FFI_ERR_CH_JOB_ID);
+		CHECK(sv2_ffi_extended_channel_past_job_clone(ext, 7777, &st) == NULL);
+		CHECK_EQ(st, SV2_FFI_ERR_CH_JOB_ID);
+		CHECK(sv2_ffi_extended_channel_past_job_clone(NULL, 1, NULL) == NULL);
+		CHECK(sv2_ffi_group_channel_future_job_clone(grp, 7777, &st) == NULL);
+		CHECK_EQ(st, SV2_FFI_ERR_CH_JOB_ID);
+		CHECK(sv2_ffi_group_channel_active_job_clone(NULL, &st) == NULL);
+		CHECK_EQ(st, SV2_FFI_ERR_INVALID);
+		// a job a channel is handed directly: NULL, and one that is not a
+		// group's to share
+		CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, NULL), SV2_FFI_ERR_INVALID);
+		CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(std, NULL), SV2_FFI_ERR_INVALID);
+	}
+	CHECK_EQ(std_group_job(std, NULL, group_job), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extended_channel_active_job(ext, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
 	CHECK_EQ(job.job_id, group_job);
 	// a job handed to the group as bytes, and activated by its id
@@ -3819,7 +3885,60 @@ static void test_server_job_refusals(void) {
 	group_job = job.job_id;
 
 	// a group's job that allows version rolling, for a channel that does not
-	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, grp, group_job), SV2_FFI_ERR_CH_VERSION_ROLLING);
+	CHECK_EQ(ext_group_job(ext, grp, group_job), SV2_FFI_ERR_CH_VERSION_ROLLING);
+	{
+		// a job built for a SetCustomMiningJob is one channel's, and
+		// one whose bytes are no coinbase gives a standard channel no
+		// merkle root
+		static const uint8_t pfx[4] = {1, 2, 3, 4};
+		uint8_t tip_c[32] = {0x31}, cbuf[512];
+		struct Sv2FfiJobFactory *jf = sv2_ffi_job_factory_new(true, NULL, 0, NULL, 0);
+		Sv2FfiSetCustomMiningJob cj;
+		Sv2FfiNewTemplate ct;
+		Sv2FfiNewExtendedMiningJob bad;
+		Sv2FfiServerStandardJob scopy;
+		struct Sv2FfiExtendedJob *custom, *junk;
+		struct Sv2FfiStandardJob *sc;
+		int32_t st = 99;
+
+		a_template(&ct, 3, true);
+		CHECK_EQ(sv2_ffi_job_factory_new_custom_job(jf, 7, 3, (const uint8_t *)"t", 1, tip_c, 0x1d00ffff, 1700000000,
+		                                            &ct, reward_50btc, sizeof(reward_50btc), 12, &cj, cbuf, sizeof(cbuf),
+		                                            NULL),
+		         SV2_FFI_OK);
+		custom = sv2_ffi_job_factory_new_extended_job_from_custom_job(jf, &cj, pfx, 4, 12, NULL);
+		CHECK(custom != NULL);
+		CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, custom), SV2_FFI_ERR_CH_JOB_ORIGIN);
+		CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(std, custom), SV2_FFI_ERR_CH_JOB_ORIGIN);
+		sv2_ffi_extended_job_free(custom);
+		memset(&bad, 0, sizeof(bad));
+		bad.channel_id = 100;
+		bad.job_id = 4242;
+		bad.version = 0x20000000;
+		bad.coinbase_tx_prefix = bytes(tip_c, 8);
+		bad.coinbase_tx_suffix = bytes(tip_c, 8);
+		junk = sv2_ffi_extended_job_from_prebuilt_job(pfx, 4, &bad, NULL);
+		CHECK(junk != NULL);
+		CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(std, junk), SV2_FFI_ERR_CH_COINBASE);
+		sv2_ffi_extended_job_free(junk);
+		sv2_ffi_job_factory_free(jf);
+
+		// a standard channel's job as an object
+		sc = sv2_ffi_standard_channel_active_job_clone(std, &st);
+		CHECK(sc != NULL);
+		CHECK_EQ(st, SV2_FFI_OK);
+		CHECK_EQ(sv2_ffi_standard_job_record(sc, &scopy, cbuf, sizeof(cbuf), NULL), SV2_FFI_OK);
+		CHECK_EQ(scopy.channel_id, o.channel_id);
+		CHECK_EQ(sv2_ffi_standard_job_record(sc, NULL, cbuf, sizeof(cbuf), NULL), SV2_FFI_ERR_INVALID);
+		sv2_ffi_standard_job_free(sc);
+		CHECK(sv2_ffi_standard_channel_active_job_clone(NULL, &st) == NULL);
+		CHECK_EQ(st, SV2_FFI_ERR_INVALID);
+		CHECK(sv2_ffi_standard_channel_future_job_clone(std, 7777, &st) == NULL);
+		CHECK_EQ(st, SV2_FFI_ERR_CH_JOB_ID);
+		CHECK(sv2_ffi_standard_channel_past_job_clone(std, 7777, &st) == NULL);
+		CHECK_EQ(st, SV2_FFI_ERR_CH_JOB_ID);
+		CHECK(sv2_ffi_standard_channel_stale_job_clone(std, 7777, NULL) == NULL);
+	}
 	// a group's job from under an older tip than the channel's
 	snp.template_id = 9;
 	snp.ntime_start = 1600000000;
@@ -3832,9 +3951,9 @@ static void test_server_job_refusals(void) {
 	pj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
 	pj.merkle_path = bytes(NULL, 0);
 	CHECK_EQ(sv2_ffi_group_channel_prebuilt_job(old, &pj, &id), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, old, id), SV2_FFI_ERR_CH_NTIME_START);
-	CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(std, old, id), SV2_FFI_ERR_CH_NTIME_START);
-	CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(NULL, old, id), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(ext_group_job(ext, old, id), SV2_FFI_ERR_CH_NTIME_START);
+	CHECK_EQ(std_group_job(std, old, id), SV2_FFI_ERR_CH_NTIME_START);
+	CHECK_EQ(std_group_job(NULL, old, id), SV2_FFI_ERR_INVALID);
 	// a prebuilt job has no template to hand out
 	CHECK_EQ(sv2_ffi_group_channel_job_origin_template(old, id, &origin, buf, sizeof(buf), &needed),
 	         SV2_FFI_ERR_CH_JOB_ORIGIN);
@@ -4078,6 +4197,282 @@ static void test_job_factory(void) {
 	sv2_ffi_job_factory_free(f);
 	sv2_ffi_job_factory_free(bare);
 	sv2_ffi_job_factory_free(NULL);
+}
+
+// Jobs as objects: built by a factory outside any channel, put together
+// from their parts, read, changed, and copied out of a channel.
+static void test_job_objects(void) {
+	static const uint8_t prefix4[4] = {0xaa, 0xbb, 0, 1}, other4[4] = {0xcc, 0xdd, 0, 2};
+	static const uint8_t prefix12[12] = {0xaa, 0xbb, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+	struct Sv2FfiJobFactory *f = sv2_ffi_job_factory_new(true, (const uint8_t *)"pool", 4, NULL, 0);
+	uint8_t tip[32] = {0x31}, buf[1024], buf2[1024], buf3[1024], zero[32] = {0};
+	Sv2FfiNewTemplate t, t_out;
+	Sv2FfiServerExtendedJob rec, rec2;
+	Sv2FfiServerStandardJob srec, srec2;
+	Sv2FfiSetCustomMiningJob cj, cj_out;
+	Sv2FfiNewExtendedMiningJob msg;
+	Sv2FfiNewMiningJob smsg;
+	Sv2FfiPrebuiltJob pj;
+	struct Sv2FfiExtendedJob *e, *e2;
+	struct Sv2FfiStandardJob *sj, *sj2;
+	int32_t status = 99;
+	uint32_t needed = 99;
+
+	CHECK(f != NULL);
+	if (!f) return;
+
+	// a future template gives a future job, with no chain tip
+	a_template(&t, 5, true);
+	e = sv2_ffi_job_factory_new_extended_job(f, 7, NULL, 0, 0, prefix4, 4, &t, reward_50btc, sizeof(reward_50btc), 12,
+	                                         &status);
+	CHECK(e != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	if (!e) return;
+	CHECK_EQ(sv2_ffi_extended_job_record(e, &rec, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK(rec.channel_id == 7 && !rec.has_ntime_start && rec.version_rolling_allowed);
+	CHECK(rec.origin == SV2_FFI_JOB_ORIGIN_TEMPLATE && rec.has_template_id && rec.template_id == 5);
+	CHECK(bytes_eq(rec.extranonce_prefix, prefix4, 4));
+	CHECK(rec.coinbase_tx_prefix_with_bip141.len == rec.coinbase_tx_prefix.len + 2);
+	CHECK_EQ(sv2_ffi_extended_job_record(e, &rec2, buf2, 4, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK(needed > 4);
+	CHECK_EQ(sv2_ffi_extended_job_record(e, NULL, buf2, sizeof(buf2), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_job_record(NULL, &rec2, buf2, sizeof(buf2), &needed), SV2_FFI_ERR_INVALID);
+	// what it was built from
+	CHECK_EQ(sv2_ffi_extended_job_origin_template(e, &t_out, buf2, sizeof(buf2), &needed), SV2_FFI_OK);
+	CHECK(t_out.template_id == 5 && t_out.future_template);
+	CHECK_EQ(sv2_ffi_extended_job_origin_template(e, &t_out, buf2, 1, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_extended_job_origin_template(NULL, &t_out, buf2, sizeof(buf2), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_job_origin_custom_job(e, &cj_out, buf2, sizeof(buf2), &needed), SV2_FFI_ERR_CH_JOB_ORIGIN);
+	CHECK_EQ(sv2_ffi_extended_job_origin_custom_job(NULL, &cj_out, buf2, sizeof(buf2), &needed), SV2_FFI_ERR_INVALID);
+	// activated, and given another prefix
+	CHECK_EQ(sv2_ffi_extended_job_activate(e, 1700000000), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_job_activate(NULL, 1700000000), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_job_set_extranonce_prefix(e, other4, 4), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_job_set_extranonce_prefix(e, NULL, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_job_set_extranonce_prefix(NULL, other4, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_job_record(e, &rec2, buf2, sizeof(buf2), &needed), SV2_FFI_OK);
+	CHECK(rec2.has_ntime_start && rec2.ntime_start == 1700000000 && rec2.job_id == rec.job_id);
+	CHECK(bytes_eq(rec2.extranonce_prefix, other4, 4));
+
+	// the same job put together from its parts
+	memset(&msg, 0, sizeof(msg));
+	msg.channel_id = rec.channel_id;
+	msg.job_id = rec.job_id;
+	msg.version = rec.version;
+	msg.version_rolling_allowed = rec.version_rolling_allowed;
+	msg.coinbase_tx_prefix = rec.coinbase_tx_prefix;
+	msg.coinbase_tx_suffix = rec.coinbase_tx_suffix;
+	e2 = sv2_ffi_extended_job_from_template(&t, prefix4, 4, reward_50btc, sizeof(reward_50btc),
+	                                        rec.coinbase_tx_prefix_with_bip141.data, rec.coinbase_tx_prefix_with_bip141.len,
+	                                        rec.coinbase_tx_suffix_with_bip141.data, rec.coinbase_tx_suffix_with_bip141.len,
+	                                        &msg, &status);
+	CHECK(e2 != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_job_record(e2, &rec2, buf2, sizeof(buf2), &needed), SV2_FFI_OK);
+	CHECK(rec2.job_id == rec.job_id && rec2.template_id == 5 && !rec2.has_ntime_start);
+	CHECK(bytes_eq(rec2.coinbase_tx_prefix_with_bip141, rec.coinbase_tx_prefix_with_bip141.data,
+	               rec.coinbase_tx_prefix_with_bip141.len));
+	CHECK(bytes_eq(rec2.coinbase_outputs, rec.coinbase_outputs.data, rec.coinbase_outputs.len));
+	sv2_ffi_extended_job_free(e2);
+	// outputs that cannot be read: the added ones, then the template's
+	CHECK(sv2_ffi_extended_job_from_template(&t, prefix4, 4, reward_50btc, 5, NULL, 0, NULL, 0, &msg, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	t.coinbase_tx_outputs_count = 3;
+	CHECK(sv2_ffi_extended_job_from_template(&t, prefix4, 4, reward_50btc, sizeof(reward_50btc), NULL, 0, NULL, 0, &msg,
+	                                         &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	a_template(&t, 5, true);
+	CHECK(sv2_ffi_extended_job_from_template(NULL, prefix4, 4, reward_50btc, sizeof(reward_50btc), NULL, 0, NULL, 0, &msg,
+	                                         &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_extended_job_from_template(&t, prefix4, 4, reward_50btc, sizeof(reward_50btc), NULL, 0, NULL, 0, NULL,
+	                                         &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	// bytes the crate did not build
+	e2 = sv2_ffi_extended_job_from_prebuilt_job(prefix4, 4, &msg, &status);
+	CHECK(e2 != NULL);
+	CHECK_EQ(sv2_ffi_extended_job_record(e2, &rec2, buf2, sizeof(buf2), &needed), SV2_FFI_OK);
+	CHECK(rec2.origin == SV2_FFI_JOB_ORIGIN_PREBUILT && !rec2.has_template_id && rec2.coinbase_outputs.len == 1 && rec2.coinbase_outputs.data[0] == 0);
+	CHECK(bytes_eq(rec2.coinbase_tx_prefix_with_bip141, rec.coinbase_tx_prefix.data, rec.coinbase_tx_prefix.len));
+	CHECK_EQ(sv2_ffi_extended_job_origin_template(e2, &t_out, buf3, sizeof(buf3), &needed), SV2_FFI_ERR_CH_JOB_ORIGIN);
+	sv2_ffi_extended_job_free(e2);
+	CHECK(sv2_ffi_extended_job_from_prebuilt_job(prefix4, 4, NULL, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_extended_job_from_prebuilt_job(NULL, 4, &msg, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+
+	// a template that is no future one needs the chain tip, whose
+	// ntime_start the job gets
+	a_template(&t, 6, false);
+	CHECK(sv2_ffi_job_factory_new_extended_job(f, 7, NULL, 0, 0, prefix4, 4, &t, reward_50btc, sizeof(reward_50btc), 12,
+	                                           &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	e2 = sv2_ffi_job_factory_new_extended_job(f, 7, tip, 0x1d00ffff, 1700000500, prefix4, 4, &t, reward_50btc,
+	                                          sizeof(reward_50btc), 12, &status);
+	CHECK(e2 != NULL);
+	CHECK_EQ(sv2_ffi_extended_job_record(e2, &rec2, buf2, sizeof(buf2), &needed), SV2_FFI_OK);
+	CHECK(rec2.has_ntime_start && rec2.ntime_start == 1700000500 && rec2.template_id == 6);
+	// each job has the factory's next id
+	CHECK(rec2.job_id != rec.job_id);
+	sv2_ffi_extended_job_free(e2);
+	// outputs that do not add up, an extranonce the scriptSig cannot hold
+	t.coinbase_tx_value_remaining = 1;
+	CHECK(sv2_ffi_job_factory_new_extended_job(f, 7, tip, 0x1d00ffff, 1700000500, prefix4, 4, &t, reward_50btc,
+	                                           sizeof(reward_50btc), 12, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	a_template(&t, 6, false);
+	CHECK(sv2_ffi_job_factory_new_extended_job(f, 7, tip, 0x1d00ffff, 1700000500, prefix4, 4, &t, reward_50btc,
+	                                           sizeof(reward_50btc), 90, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK(sv2_ffi_job_factory_new_extended_job(NULL, 7, tip, 0x1d00ffff, 1700000500, prefix4, 4, &t, reward_50btc,
+	                                           sizeof(reward_50btc), 12, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_job_factory_new_extended_job(f, 7, tip, 0x1d00ffff, 1700000500, prefix4, 4, NULL, reward_50btc,
+	                                           sizeof(reward_50btc), 12, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+
+	// a standard job, with the merkle root for its whole extranonce
+	sj = sv2_ffi_job_factory_new_standard_job(f, 9, tip, 0x1d00ffff, 1700000500, prefix12, 12, &t, reward_50btc,
+	                                          sizeof(reward_50btc), &status);
+	CHECK(sj != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	if (!sj) return;
+	CHECK_EQ(sv2_ffi_standard_job_record(sj, &srec, buf2, sizeof(buf2), &needed), SV2_FFI_OK);
+	CHECK(srec.channel_id == 9 && srec.has_ntime_start && srec.ntime_start == 1700000500 && srec.template_id == 6);
+	CHECK(memcmp(srec.merkle_root, zero, 32) != 0);
+	CHECK(bytes_eq(srec.extranonce_prefix, prefix12, 12));
+	CHECK_EQ(sv2_ffi_standard_job_record(sj, &srec2, buf3, 4, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_standard_job_record(NULL, &srec2, buf3, sizeof(buf3), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_job_origin_template(sj, &t_out, buf3, sizeof(buf3), &needed), SV2_FFI_OK);
+	CHECK_EQ(t_out.template_id, 6);
+	CHECK_EQ(sv2_ffi_standard_job_origin_template(NULL, &t_out, buf3, sizeof(buf3), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_job_activate(sj, 1700000900), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_job_activate(NULL, 1700000900), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_job_record(sj, &srec2, buf3, sizeof(buf3), &needed), SV2_FFI_OK);
+	CHECK_EQ(srec2.ntime_start, 1700000900);
+	CHECK(sv2_ffi_job_factory_new_standard_job(f, 9, NULL, 0, 0, prefix12, 12, &t, reward_50btc, sizeof(reward_50btc),
+	                                           &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	CHECK(sv2_ffi_job_factory_new_standard_job(NULL, 9, tip, 0x1d00ffff, 1700000500, prefix12, 12, &t, reward_50btc,
+	                                           sizeof(reward_50btc), &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	// outputs that do not add up, an extranonce the scriptSig cannot hold
+	t.coinbase_tx_value_remaining = 1;
+	CHECK(sv2_ffi_job_factory_new_standard_job(f, 9, tip, 0x1d00ffff, 1700000500, prefix12, 12, &t, reward_50btc,
+	                                           sizeof(reward_50btc), &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	a_template(&t, 6, false);
+	{
+		uint8_t wide[96] = {0};
+		CHECK(sv2_ffi_job_factory_new_standard_job(f, 9, tip, 0x1d00ffff, 1700000500, wide, sizeof(wide), &t, reward_50btc,
+		                                           sizeof(reward_50btc), &status) == NULL);
+		CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+		// a NULL status is no obstacle, to a refusal or to a job
+		CHECK(sv2_ffi_job_factory_new_standard_job(f, 9, tip, 0x1d00ffff, 1700000500, wide, sizeof(wide), &t, reward_50btc,
+		                                           sizeof(reward_50btc), NULL) == NULL);
+		sj2 = sv2_ffi_job_factory_new_standard_job(f, 9, tip, 0x1d00ffff, 1700000500, prefix12, 12, &t, reward_50btc,
+		                                           sizeof(reward_50btc), NULL);
+		CHECK(sj2 != NULL);
+		sv2_ffi_standard_job_free(sj2);
+	}
+	// and the same one from its parts
+	memset(&smsg, 0, sizeof(smsg));
+	smsg.channel_id = srec.channel_id;
+	smsg.job_id = srec.job_id;
+	smsg.has_ntime_start = true;
+	smsg.ntime_start = srec.ntime_start;
+	smsg.version = srec.version;
+	memcpy(smsg.merkle_root, srec.merkle_root, 32);
+	sj2 = sv2_ffi_standard_job_from_template(&t, prefix12, 12, reward_50btc, sizeof(reward_50btc),
+	                                         srec.coinbase_tx_prefix.data, srec.coinbase_tx_prefix.len,
+	                                         srec.coinbase_tx_suffix.data, srec.coinbase_tx_suffix.len, &smsg, &status);
+	CHECK(sj2 != NULL);
+	CHECK_EQ(sv2_ffi_standard_job_record(sj2, &srec2, buf3, sizeof(buf3), &needed), SV2_FFI_OK);
+	CHECK(srec2.job_id == srec.job_id && memcmp(srec2.merkle_root, srec.merkle_root, 32) == 0);
+	CHECK(bytes_eq(srec2.coinbase_tx_prefix, srec.coinbase_tx_prefix.data, srec.coinbase_tx_prefix.len));
+	sv2_ffi_standard_job_free(sj2);
+	CHECK(sv2_ffi_standard_job_from_template(&t, prefix12, 12, reward_50btc, 5, NULL, 0, NULL, 0, &smsg, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	CHECK(sv2_ffi_standard_job_from_template(&t, prefix12, 12, reward_50btc, sizeof(reward_50btc), NULL, 0, NULL, 0, NULL,
+	                                         &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	sv2_ffi_standard_job_free(sj);
+	sv2_ffi_standard_job_free(NULL);
+
+	// a job for a SetCustomMiningJob: active, on the message's channel
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, &t,
+	                                            reward_50btc, sizeof(reward_50btc), 12, &cj, buf2, sizeof(buf2), &needed),
+	         SV2_FFI_OK);
+	e2 = sv2_ffi_job_factory_new_extended_job_from_custom_job(f, &cj, prefix4, 4, 12, &status);
+	CHECK(e2 != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	if (!e2) return;
+	CHECK_EQ(sv2_ffi_extended_job_record(e2, &rec2, buf3, sizeof(buf3), &needed), SV2_FFI_OK);
+	CHECK(rec2.origin == SV2_FFI_JOB_ORIGIN_CUSTOM && rec2.channel_id == 7 && rec2.ntime_start == 1700000000);
+	CHECK(!rec2.has_template_id);
+	{
+		uint8_t buf4[1024];
+		struct Sv2FfiExtendedJob *e3;
+
+		CHECK_EQ(sv2_ffi_extended_job_origin_custom_job(e2, &cj_out, buf4, sizeof(buf4), &needed), SV2_FFI_OK);
+		CHECK(cj_out.request_id == 3 && str_eq(cj_out.token, "tok"));
+		CHECK_EQ(sv2_ffi_extended_job_origin_template(e2, &t_out, buf4, sizeof(buf4), &needed), SV2_FFI_ERR_CH_JOB_ORIGIN);
+		// from its parts
+		memset(&msg, 0, sizeof(msg));
+		msg.channel_id = 7;
+		msg.job_id = rec2.job_id;
+		msg.has_ntime_start = true;
+		msg.ntime_start = 1700000000;
+		msg.version = rec2.version;
+		msg.coinbase_tx_prefix = rec2.coinbase_tx_prefix;
+		msg.coinbase_tx_suffix = rec2.coinbase_tx_suffix;
+		e3 = sv2_ffi_extended_job_from_custom_job(&cj, prefix4, 4, rec2.coinbase_outputs.data, rec2.coinbase_outputs.len,
+		                                          rec2.coinbase_tx_prefix_with_bip141.data,
+		                                          rec2.coinbase_tx_prefix_with_bip141.len,
+		                                          rec2.coinbase_tx_suffix_with_bip141.data,
+		                                          rec2.coinbase_tx_suffix_with_bip141.len, &msg, &status);
+		CHECK(e3 != NULL);
+		CHECK_EQ(sv2_ffi_extended_job_origin_custom_job(e3, &cj_out, buf4, sizeof(buf4), &needed), SV2_FFI_OK);
+		CHECK_EQ(cj_out.request_id, 3);
+		sv2_ffi_extended_job_free(e3);
+		CHECK(sv2_ffi_extended_job_from_custom_job(NULL, prefix4, 4, NULL, 0, NULL, 0, NULL, 0, &msg, &status) == NULL);
+		CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+		CHECK(sv2_ffi_extended_job_from_custom_job(&cj, prefix4, 4, rec2.coinbase_outputs.data, 3, NULL, 0, NULL, 0, &msg,
+		                                           &status) == NULL);
+		CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	}
+	sv2_ffi_extended_job_free(e2);
+	CHECK(sv2_ffi_job_factory_new_extended_job_from_custom_job(f, &cj, prefix4, 4, 200, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK(sv2_ffi_job_factory_new_extended_job_from_custom_job(f, NULL, prefix4, 4, 12, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_job_factory_new_extended_job_from_custom_job(NULL, &cj, prefix4, 4, 12, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+
+	// a job from bytes handed over: future without an ntime_start
+	memset(&pj, 0, sizeof(pj));
+	pj.version = 0x20000000;
+	pj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	pj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	pj.merkle_path = bytes(NULL, 0);
+	e2 = sv2_ffi_job_factory_new_extended_job_from_prebuilt_job(f, 7, prefix4, 4, &pj, 12, &status);
+	CHECK(e2 != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_job_record(e2, &rec2, buf3, sizeof(buf3), &needed), SV2_FFI_OK);
+	CHECK(rec2.origin == SV2_FFI_JOB_ORIGIN_PREBUILT && !rec2.has_ntime_start && rec2.version_rolling_allowed);
+	CHECK(bytes_eq(rec2.coinbase_tx_prefix, cb_prefix, sizeof(cb_prefix)));
+	sv2_ffi_extended_job_free(e2);
+	pj.coinbase_tx_prefix = bytes(tip, 8);
+	CHECK(sv2_ffi_job_factory_new_extended_job_from_prebuilt_job(f, 7, prefix4, 4, &pj, 12, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_COINBASE);
+	CHECK(sv2_ffi_job_factory_new_extended_job_from_prebuilt_job(f, 7, prefix4, 4, NULL, 12, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_job_factory_new_extended_job_from_prebuilt_job(NULL, 7, prefix4, 4, &pj, 12, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+
+	sv2_ffi_extended_job_free(e);
+	sv2_ffi_extended_job_free(NULL);
+	sv2_ffi_job_factory_free(f);
 }
 
 // What the client channels refuse, what their share accounting can be
@@ -4692,6 +5087,7 @@ int main(void) {
 	test_template_jobs();
 	test_server_job_refusals();
 	test_job_factory();
+	test_job_objects();
 	test_block_on_template_job();
 	test_client_refusals();
 	test_utility_refusals();

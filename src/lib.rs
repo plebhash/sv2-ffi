@@ -34,7 +34,7 @@
 //!   the frame the session decoded it from, which the session keeps until
 //!   its next decode.
 //! - The Rust allocations a caller holds are the objects of the `_new()`
-//!   functions and the extranonce prefix objects, each released with its `_free()`: a `Sv2FfiNoise` or a
+//!   functions, the extranonce prefix objects and the job objects, each released with its `_free()`: a `Sv2FfiNoise` or a
 //!   `Sv2FfiPlain` per connection, and in `channels` an allocator, the
 //!   prefix objects it allocates or `_from_wire()` makes, a
 //!   channel object per channel, which keeps the jobs it was given, a job
@@ -79,6 +79,8 @@ const _: () = {
     send::<channels::server::factory::Sv2FfiJobFactory>();
     send::<Sv2FfiExtranonceAllocator>();
     send::<Sv2FfiExtranoncePrefix>();
+    send::<Sv2FfiExtendedJob>();
+    send::<Sv2FfiStandardJob>();
     send::<Sv2FfiExtendedChannel>();
     send::<Sv2FfiStandardChannel>();
     send::<Sv2FfiClientExtendedChannel>();
