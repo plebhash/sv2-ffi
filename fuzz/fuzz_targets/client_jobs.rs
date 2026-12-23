@@ -5,6 +5,7 @@
 #![no_main]
 
 mod input;
+mod prefix;
 
 use input::{view, Input};
 use libfuzzer_sys::fuzz_target;
@@ -32,7 +33,6 @@ fuzz_target!(|data: &[u8]| {
             user_identity: view(b"m"),
             nominal_hash_rate: 1.0e6,
             target: easy.as_ptr(),
-            extranonce_prefix: view(&prefix),
             extranonce_size: (flags & 7) as u16,
             max_past_jobs: 2,
             no_version_rolling: flags & 0x80 != 0,
@@ -49,17 +49,26 @@ fuzz_target!(|data: &[u8]| {
             8,
             1,
             [7u8; 16].as_ptr(),
+            core::ptr::null_mut(),
         );
         assert!(!a.is_null());
         let (ext, std) = if flags & 0x40 == 0 {
             (
-                sv2_ffi_client_extended_channel_new(&open, &mut status),
-                sv2_ffi_client_standard_channel_new(&open, &mut status),
+                prefix::with(prefix::wire(&prefix), |p| {
+                    sv2_ffi_client_extended_channel_new(p, &open, &mut status)
+                }),
+                prefix::with(prefix::wire(&prefix), |p| {
+                    sv2_ffi_client_standard_channel_new(p, &open, &mut status)
+                }),
             )
         } else {
             (
-                sv2_ffi_client_extended_channel_new_with_allocator(a, &open, &mut status),
-                sv2_ffi_client_standard_channel_new_with_allocator(a, &open, &mut status),
+                prefix::with(prefix::extended(a, open.extranonce_size as u32), |p| {
+                    sv2_ffi_client_extended_channel_new(p, &open, &mut status)
+                }),
+                prefix::with(prefix::standard(a), |p| {
+                    sv2_ffi_client_standard_channel_new(p, &open, &mut status)
+                }),
             )
         };
         ok(status);
@@ -240,11 +249,15 @@ fuzz_target!(|data: &[u8]| {
                         let mut tip = [0u8; 32];
                         tip[0] = p.len() as u8;
                         ok(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip.as_ptr()));
-                        ok(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(
-                            ext, a,
-                        ));
-                        ok(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(
-                            std, a,
+                        // a prefix as the allocator made it, and one widened
+                        // and given another upstream part
+                        let rollable = sv2_ffi_client_extended_channel_rollable_extranonce_size(ext) as u32;
+                        ok(prefix::with(prefix::extended(a, rollable), |p| {
+                            sv2_ffi_client_extended_channel_set_extranonce_prefix(ext, p)
+                        }));
+                        ok(prefix::with(
+                            prefix::widen(prefix::standard(a), &tip[..p.len() % 5]),
+                            |p| sv2_ffi_client_standard_channel_set_extranonce_prefix(std, p),
                         ));
                     }
                     let mut out = [0u8; 32];

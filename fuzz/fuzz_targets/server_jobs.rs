@@ -7,6 +7,7 @@
 #![no_main]
 
 mod input;
+mod prefix;
 
 use input::{view, Input};
 use libfuzzer_sys::fuzz_target;
@@ -34,14 +35,22 @@ fuzz_target!(|data: &[u8]| {
     let easy = [0xffu8; 32];
     let tag = inp.bytes((flags >> 4) as usize).to_vec();
     unsafe {
-        let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 64, flags & 1, [7u8; 16].as_ptr());
+        let a = sv2_ffi_extranonce_allocator_new(
+            [0xaa, 0xbb].as_ptr(),
+            2,
+            12,
+            64,
+            flags & 1,
+            [7u8; 16].as_ptr(),
+            core::ptr::null_mut(),
+        );
         assert!(!a.is_null());
         let open = Sv2FfiChannelOpen {
             channel_id: 1,
             user_identity: view(b"w"),
             nominal_hash_rate: 1.0e6,
             max_target: easy.as_ptr(),
-            min_extranonce_size: 4,
+            rollable_extranonce_size: sv2_ffi_extranonce_allocator_rollable_size(a) as u16,
             share_batch_size: (flags as u32 >> 1) & 3,
             expected_shares_per_minute: 6.0,
             max_past_jobs: 2,
@@ -51,27 +60,35 @@ fuzz_target!(|data: &[u8]| {
         let mut status = 0;
         let (ext, std) = if flags & 0x80 == 0 {
             (
-                sv2_ffi_extended_channel_new(a, &open, &mut status),
-                sv2_ffi_standard_channel_new(a, &open, &mut status),
+                prefix::with(prefix::extended(a, 4), |p| {
+                    sv2_ffi_extended_channel_new(p, &open, &mut status)
+                }),
+                prefix::with(prefix::standard(a), |p| {
+                    sv2_ffi_standard_channel_new(p, &open, &mut status)
+                }),
             )
         } else {
             (
-                sv2_ffi_extended_channel_new_for_job_declaration_client(
-                    a,
-                    &open,
-                    flags & 2 != 0,
-                    tag.as_ptr(),
-                    tag.len() as u32,
-                    &mut status,
-                ),
-                sv2_ffi_standard_channel_new_for_job_declaration_client(
-                    a,
-                    &open,
-                    flags & 2 != 0,
-                    tag.as_ptr(),
-                    tag.len() as u32,
-                    &mut status,
-                ),
+                prefix::with(prefix::extended(a, 4), |p| {
+                    sv2_ffi_extended_channel_new_for_job_declaration_client(
+                        p,
+                        &open,
+                        flags & 2 != 0,
+                        tag.as_ptr(),
+                        tag.len() as u32,
+                        &mut status,
+                    )
+                }),
+                prefix::with(prefix::standard(a), |p| {
+                    sv2_ffi_standard_channel_new_for_job_declaration_client(
+                        p,
+                        &open,
+                        flags & 2 != 0,
+                        tag.as_ptr(),
+                        tag.len() as u32,
+                        &mut status,
+                    )
+                }),
             )
         };
         ok(status);
@@ -322,8 +339,16 @@ fuzz_target!(|data: &[u8]| {
                     ok(sv2_ffi_standard_channel_on_group_channel_job(std, grp, id));
                 }
                 6 => {
-                    ok(sv2_ffi_extended_channel_set_extranonce_prefix(ext, a));
-                    ok(sv2_ffi_standard_channel_set_extranonce_prefix(std, a));
+                    ok(prefix::with(prefix::extended(a, 4), |p| {
+                        sv2_ffi_extended_channel_set_extranonce_prefix(ext, p)
+                    }));
+                    ok(prefix::with(prefix::standard(a), |p| {
+                        sv2_ffi_standard_channel_set_extranonce_prefix(std, p)
+                    }));
+                    // a server channel refuses a prefix no allocator made
+                    ok(prefix::with(prefix::widen(prefix::standard(a), &[1]), |p| {
+                        sv2_ffi_standard_channel_set_extranonce_prefix(std, p)
+                    }));
                 }
                 7 => {
                     let p = inp.bytes(inp.0.first().copied().unwrap_or(0) as usize % 40).to_vec();

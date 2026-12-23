@@ -3,6 +3,7 @@
 
 use binary_sv2::B032Owned;
 use bitcoin::hashes::Hash as _;
+use channels_sv2::extranonce_manager::AllocatedExtranoncePrefix;
 use channels_sv2::server::error::ExtendedChannelError;
 use channels_sv2::server::extended::ExtendedChannel;
 use channels_sv2::server::jobs::error::JobFactoryError;
@@ -14,7 +15,7 @@ use crate::channels::server::{
     prebuilt, share_status, tag, user_identity, Sv2FfiGroupChannel, Sv2FfiServerExtendedJob,
 };
 use crate::channels::{
-    alloc_err, Sv2FfiChannelOpen, Sv2FfiExtranonceAllocator, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
+    take_allocated, Sv2FfiChannelOpen, Sv2FfiExtranoncePrefix, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
     SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID,
     SV2_FFI_ERR_CH_MAX_TARGET, SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_NTIME_START, SV2_FFI_ERR_CH_OTHER,
     SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE, SV2_FFI_ERR_CH_TARGET, SV2_FFI_ERR_CH_VERSION_ROLLING,
@@ -57,13 +58,15 @@ fn err(e: ExtendedChannelError) -> i32 {
 /// # Safety
 /// As `sv2_ffi_extended_channel_new()`.
 unsafe fn new(
-    allocator: *mut Sv2FfiExtranonceAllocator,
+    // already taken out of its object: an error drops it, and its index
+    // stays reserved like a freed channel's
+    prefix: AllocatedExtranoncePrefix,
     o: *const Sv2FfiChannelOpen,
     // for a Job Declaration Client: whether it has a pool tag, and its own
     job_declaration_client: Option<(bool, String)>,
 ) -> Result<Sv2FfiExtendedChannel, i32> {
     // SAFETY: forwarded to the caller
-    let (a, o) = unsafe { (obj_mut(allocator)?, obj(o)?) };
+    let o = unsafe { obj(o)? };
     // SAFETY: forwarded to the caller
     let (user, max_target) = unsafe { (user_identity(&o.user_identity)?, le_target(o.max_target)?) };
     // a Job Declaration Client without a pool tag does not have the field read
@@ -72,13 +75,8 @@ unsafe fn new(
         // SAFETY: forwarded to the caller
         _ => unsafe { tag(&o.pool_tag)? },
     };
-    let prefix = a
-        .inner
-        .allocate_extended(o.min_extranonce_size as usize)
-        .map_err(alloc_err)?;
-    let rollable = a.inner.rollable_extranonce_size() as u16;
+    let rollable = o.rollable_extranonce_size;
     let max_past_jobs = (o.max_past_jobs != 0).then_some(o.max_past_jobs as usize);
-    // an error drops the prefix, which stays reserved like a freed channel's
     let inner = match job_declaration_client {
         None => ExtendedChannel::new_for_pool(
             o.channel_id,
@@ -112,37 +110,43 @@ unsafe fn new(
     Ok(Sv2FfiExtendedChannel { inner })
 }
 
-/// Open an extended channel with a prefix from `allocator`; the miner rolls
-/// the allocator's rollable bytes (`sv2_ffi_extranonce_allocator_rollable_size()`).
-/// Version rolling is allowed unless `no_version_rolling` is set.  The
-/// channel's target is the crate's, from the nominal hashrate and
-/// `expected_shares_per_minute`: read it with
+/// Open an extended channel with `prefix`, an allocated one
+/// (`sv2_ffi_extranonce_allocator_allocate_extended()`), which the call
+/// takes out of its object whatever it returns; the miner rolls
+/// `o.rollable_extranonce_size` bytes.  Version rolling is allowed unless
+/// `no_version_rolling` is set.  The channel's target is the crate's, from
+/// the nominal hashrate and `expected_shares_per_minute`: read it with
 /// `sv2_ffi_extended_channel_target()` for OpenExtendedMiningChannel.Success.
-/// Returns NULL with `*status` set when the request is refused, including
+/// Returns NULL with `*status` set when the request is refused:
 /// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8, which
-/// comes from the miner.  A request the channel refuses once its prefix is
-/// allocated (`SV2_FFI_ERR_CH_MAX_TARGET`, `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`,
-/// and `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` for a `pool_tag` that leaves the
-/// coinbase scriptSig no room for the extranonce)
-/// has used that prefix all the same: it stays reserved in the allocator
-/// like a freed channel's (stratum-mining/stratum#2577).  One the allocator
-/// refuses (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`)
-/// has not.
+/// comes from the miner, `SV2_FFI_ERR_CH_MAX_TARGET`,
+/// `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`, and
+/// `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the prefix and the rollable bytes
+/// do not fit the coinbase scriptSig next to `pool_tag`.  The crate does not
+/// check here that the prefix and the rollable bytes stay within 32 bytes
+/// together, as it does for a new prefix later: that is the caller's.  A
+/// refused request has
+/// used the prefix all the same: its index stays reserved in the allocator
+/// like a freed channel's (stratum-mining/stratum#2577).  Only a `prefix`
+/// that is NULL, not an allocated one (both `SV2_FFI_ERR_INVALID`) or
+/// already taken (`SV2_FFI_ERR_STATE`) is left as it was.
 /// Free with `sv2_ffi_extended_channel_free()`.
 ///
 /// # Safety
-/// `allocator` must be a live allocator, `o` must point at a record whose
+/// `prefix` must be NULL or a live prefix, `o` must point at a record whose
 /// byte fields describe readable memory and whose `max_target` points at 32
 /// bytes, and `status` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_extended_channel_new(
-    allocator: *mut Sv2FfiExtranonceAllocator,
+    prefix: *mut Sv2FfiExtranoncePrefix,
     o: *const Sv2FfiChannelOpen,
     status: *mut i32,
 ) -> *mut Sv2FfiExtendedChannel {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
     guard(core::ptr::null_mut(), || {
         // SAFETY: forwarded to the caller
-        let r = unsafe { new(allocator, o, None) };
+        let r = unsafe { take_allocated(prefix) }.and_then(|prefix| unsafe { new(prefix, o, None) });
         let (p, s) = match r {
             Ok(ch) => (Box::into_raw(Box::new(ch)), SV2_FFI_OK),
             Err(e) => (core::ptr::null_mut(), e),
@@ -553,21 +557,25 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_close_partial_share_batch(ch: 
 /// `miner_tag_len` readable bytes, or be NULL when that is 0.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_extended_channel_new_for_job_declaration_client(
-    allocator: *mut Sv2FfiExtranonceAllocator,
+    prefix: *mut Sv2FfiExtranoncePrefix,
     o: *const Sv2FfiChannelOpen,
     has_pool_tag: bool,
     miner_tag: *const u8,
     miner_tag_len: u32,
     status: *mut i32,
 ) -> *mut Sv2FfiExtendedChannel {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
     guard(core::ptr::null_mut(), || {
         let r = (|| {
+            // SAFETY: forwarded to the caller
+            let prefix = unsafe { take_allocated(prefix)? };
             // SAFETY: forwarded to the caller
             let miner_tag = unsafe { input(miner_tag, miner_tag_len as usize)? };
             // SAFETY: the slice is readable
             let miner_tag = unsafe { tag(&Sv2FfiBytes::from_slice(miner_tag))? };
             // SAFETY: forwarded to the caller
-            unsafe { new(allocator, o, Some((has_pool_tag, miner_tag))) }
+            unsafe { new(prefix, o, Some((has_pool_tag, miner_tag))) }
         })();
         let (p, s) = match r {
             Ok(ch) => (Box::into_raw(Box::new(ch)), SV2_FFI_OK),
@@ -770,32 +778,33 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_full_extranonce_size(ch: *cons
     })
 }
 
-/// SetExtranoncePrefix: give the channel a new prefix from `allocator`.
+/// SetExtranoncePrefix: give the channel the new `prefix`, an allocated
+/// one, which the call takes out of its object whatever it returns.
 /// The jobs that follow use it; the ones created before keep theirs, and
 /// shares on them are validated with it.  The previous prefix is not
 /// released here: the channel keeps it for as long as a job created under
 /// it can take shares.  `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the new prefix
 /// and the rollable bytes would exceed 32 bytes, and
 /// `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when they would not fit the coinbase
-/// scriptSig; the channel is left unchanged, and the prefix that was
-/// allocated stays reserved like a freed channel's.  When the allocator
-/// itself refuses (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`)
-/// nothing was allocated.  Read the new prefix
+/// scriptSig; the channel is left unchanged, and the index of the refused
+/// prefix stays reserved like a freed channel's.  A `prefix` that is NULL,
+/// not an allocated one (both `SV2_FFI_ERR_INVALID`) or already taken
+/// (`SV2_FFI_ERR_STATE`) is left as it was.  Read the new prefix
 /// with `sv2_ffi_extended_channel_extranonce_prefix()`.
 ///
 /// # Safety
-/// `ch` must be a live channel and `allocator` a live allocator.
+/// `ch` must be a live channel and `prefix` NULL or a live prefix.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_extended_channel_set_extranonce_prefix(
     ch: *mut Sv2FfiExtendedChannel,
-    allocator: *mut Sv2FfiExtranonceAllocator,
+    prefix: *mut Sv2FfiExtranoncePrefix,
 ) -> i32 {
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
             // SAFETY: forwarded to the caller
-            let (ch, a) = unsafe { (obj_mut(ch)?, obj_mut(allocator)?) };
-            let rollable = ch.inner.get_rollable_extranonce_size() as usize;
-            let prefix = a.inner.allocate_extended(rollable).map_err(alloc_err)?;
+            let prefix = unsafe { take_allocated(prefix)? };
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj_mut(ch)? };
             ch.inner.set_extranonce_prefix(prefix).map_err(err)?;
             Ok(SV2_FFI_OK)
         })())

@@ -25,8 +25,9 @@
 //! from share validation, or a negative `SV2_FFI_ERR_CH_*` /
 //! `SV2_FFI_ERR_SHARE_*` code.  `sv2_ffi_channel_error_code()` gives the
 //! spec's error-code string for one, as the crate defines it, for the error
-//! reply.  A channel and the allocator it came from share state, so they
-//! are used by one thread at a time, as one object (the header's Threads).
+//! reply.  An allocator, its prefixes and the channels that took them share
+//! state, so they are used by one thread at a time, as one object (the
+//! header's Threads).
 
 use crate::ffi::{guard, Sv2FfiBytes};
 
@@ -132,9 +133,10 @@ pub struct Sv2FfiChannelOpen {
     pub nominal_hash_rate: f32,
     /// `max_target` as sent: 32 bytes as on the wire
     pub max_target: *const u8,
-    /// Extended channels: the rollable bytes asked for
-    /// (`min_extranonce_size`); at most what the allocator leaves
-    pub min_extranonce_size: u16,
+    /// Extended channels: the bytes the miner rolls.  What the prefix's
+    /// allocator leaves (`sv2_ffi_extranonce_allocator_rollable_size()`)
+    /// is the most that keeps within the allocator's extranonce length
+    pub rollable_extranonce_size: u16,
     /// How many accepted shares one SubmitShares.Success acknowledges.
     /// With 0 no accepted share ever fills a batch, and the shares are
     /// acknowledged only when the server closes one
@@ -268,13 +270,84 @@ mod tests {
         (prefix, suffix)
     }
 
+    // Allocate a prefix and open a channel with it, as a server does
+    unsafe fn ext_new(
+        a: *mut Sv2FfiExtranonceAllocator,
+        o: &Sv2FfiChannelOpen,
+        status: &mut i32,
+    ) -> *mut Sv2FfiExtendedChannel {
+        unsafe {
+            let p = sv2_ffi_extranonce_allocator_allocate_extended(a, o.rollable_extranonce_size as u32, status);
+            let ch = if p.is_null() {
+                core::ptr::null_mut()
+            } else {
+                sv2_ffi_extended_channel_new(p, o, status)
+            };
+            sv2_ffi_extranonce_prefix_free(p);
+            ch
+        }
+    }
+
+    unsafe fn std_new(
+        a: *mut Sv2FfiExtranonceAllocator,
+        o: &Sv2FfiChannelOpen,
+        status: &mut i32,
+    ) -> *mut Sv2FfiStandardChannel {
+        unsafe {
+            let p = sv2_ffi_extranonce_allocator_allocate_standard(a, status);
+            let ch = if p.is_null() {
+                core::ptr::null_mut()
+            } else {
+                sv2_ffi_standard_channel_new(p, o, status)
+            };
+            sv2_ffi_extranonce_prefix_free(p);
+            ch
+        }
+    }
+
+    // Open a client channel with the prefix bytes of a Success message
+    unsafe fn cli_ext_new(
+        prefix: &[u8],
+        o: &Sv2FfiClientChannelOpen,
+        status: &mut i32,
+    ) -> *mut Sv2FfiClientExtendedChannel {
+        unsafe {
+            let p = sv2_ffi_extranonce_prefix_from_wire(prefix.as_ptr(), prefix.len() as u32, core::ptr::null_mut());
+            let ch = sv2_ffi_client_extended_channel_new(p, o, status);
+            sv2_ffi_extranonce_prefix_free(p);
+            ch
+        }
+    }
+
+    unsafe fn cli_std_new(
+        prefix: &[u8],
+        o: &Sv2FfiClientChannelOpen,
+        status: &mut i32,
+    ) -> *mut Sv2FfiClientStandardChannel {
+        unsafe {
+            let p = sv2_ffi_extranonce_prefix_from_wire(prefix.as_ptr(), prefix.len() as u32, core::ptr::null_mut());
+            let ch = sv2_ffi_client_standard_channel_new(p, o, status);
+            sv2_ffi_extranonce_prefix_free(p);
+            ch
+        }
+    }
+
+    unsafe fn cli_ext_set(ch: *mut Sv2FfiClientExtendedChannel, prefix: &[u8]) -> i32 {
+        unsafe {
+            let p = sv2_ffi_extranonce_prefix_from_wire(prefix.as_ptr(), prefix.len() as u32, core::ptr::null_mut());
+            let r = sv2_ffi_client_extended_channel_set_extranonce_prefix(ch, p);
+            sv2_ffi_extranonce_prefix_free(p);
+            r
+        }
+    }
+
     fn open(channel_id: u32, max_target: &[u8; 32]) -> Sv2FfiChannelOpen {
         Sv2FfiChannelOpen {
             channel_id,
             user_identity: Sv2FfiBytes::from_slice(b"worker"),
             nominal_hash_rate: 1.0e6,
             max_target: max_target.as_ptr(),
-            min_extranonce_size: 8,
+            rollable_extranonce_size: 8,
             share_batch_size: 1,
             expected_shares_per_minute: 8.0,
             max_past_jobs: 4,
@@ -342,12 +415,20 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             assert!(!a.is_null());
             assert_eq!(sv2_ffi_extranonce_allocator_rollable_size(a), 8);
 
             let mut status = 99;
-            let ch = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
+            let ch = ext_new(a, &open(7, &easy), &mut status);
             assert!(!ch.is_null());
             assert_eq!(status, SV2_FFI_OK);
             let mut p = [0u8; 12];
@@ -420,9 +501,17 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             let mut status = 99;
-            let ch = sv2_ffi_standard_channel_new(a, &open(9, &easy), &mut status);
+            let ch = std_new(a, &open(9, &easy), &mut status);
             assert!(!ch.is_null(), "{status}");
             let mut p = [0u8; 12];
             assert_eq!(sv2_ffi_standard_channel_extranonce_prefix(ch, p.as_mut_ptr(), 12), 12);
@@ -476,7 +565,7 @@ mod tests {
 
             // a zero max_target is refused at open
             let mut status = 0;
-            assert!(sv2_ffi_standard_channel_new(a, &open(10, &[0u8; 32]), &mut status).is_null());
+            assert!(std_new(a, &open(10, &[0u8; 32]), &mut status).is_null());
             assert_eq!(status, SV2_FFI_ERR_CH_MAX_TARGET);
             assert_eq!(
                 sv2_ffi_channel_error_code(status).as_slice().unwrap(),
@@ -493,9 +582,17 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             let mut status = 99;
-            let ch = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
+            let ch = ext_new(a, &open(7, &easy), &mut status);
             assert!(!ch.is_null(), "{status}");
             let mut channel_prefix = [0u8; 12];
             let n = sv2_ffi_extended_channel_extranonce_prefix(ch, channel_prefix.as_mut_ptr(), 12) as usize;
@@ -580,13 +677,21 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             let mut status = 99;
             let o = Sv2FfiChannelOpen {
                 no_version_rolling: true,
                 ..open(7, &easy)
             };
-            let ch = sv2_ffi_extended_channel_new(a, &o, &mut status);
+            let ch = ext_new(a, &o, &mut status);
             assert!(!ch.is_null(), "{status}");
             assert_eq!(sv2_ffi_extended_channel_set_target(ch, easy.as_ptr()), SV2_FFI_OK);
             let mut job_id = 0;
@@ -631,9 +736,17 @@ mod tests {
         let (prefix, suffix) = coinbase();
         let (t1, t2) = (target_top(0x7f), target_top(0x3f));
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             let mut status = 99;
-            let ch = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
+            let ch = ext_new(a, &open(7, &easy), &mut status);
             assert!(!ch.is_null(), "{status}");
             assert_eq!(sv2_ffi_extended_channel_set_target(ch, t1.as_ptr()), SV2_FFI_OK);
 
@@ -686,9 +799,17 @@ mod tests {
     fn a_target_stays_at_or_below_max_target() {
         let (max, current, lower) = (target_top(0x7f), target_top(0x3f), target_top(0x0f));
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             let mut status = 99;
-            let ch = sv2_ffi_extended_channel_new(a, &open(7, &max), &mut status);
+            let ch = ext_new(a, &open(7, &max), &mut status);
             assert!(!ch.is_null(), "{status}");
             // a SetTarget never goes above max_target (spec 5.3.21)
             assert_eq!(
@@ -713,7 +834,7 @@ mod tests {
             sv2_ffi_extended_channel_free(ch);
 
             // the same on a standard channel
-            let ch = sv2_ffi_standard_channel_new(a, &open(9, &max), &mut status);
+            let ch = std_new(a, &open(9, &max), &mut status);
             assert!(!ch.is_null(), "{status}");
             assert_eq!(sv2_ffi_standard_channel_set_target(ch, current.as_ptr()), SV2_FFI_OK);
             assert_eq!(
@@ -737,15 +858,23 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             let mut status = 99;
             let o = Sv2FfiChannelOpen {
                 share_batch_size: 3,
                 ..open(7, &easy)
             };
-            let ch = sv2_ffi_extended_channel_new(a, &o, &mut status);
+            let ch = ext_new(a, &o, &mut status);
             assert!(!ch.is_null(), "{status}");
-            let std = sv2_ffi_standard_channel_new(a, &o, &mut status);
+            let std = std_new(a, &o, &mut status);
             assert!(!std.is_null(), "{status}");
 
             let (mut hashrate, mut target, mut changed) = ([0u8; 32], [0u8; 32], false);
@@ -860,27 +989,35 @@ mod tests {
             (f32::MAX, SV2_FFI_OK),
         ];
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             for (rate, expected) in rates {
                 let o = Sv2FfiChannelOpen {
                     nominal_hash_rate: rate,
                     ..open(7, &easy)
                 };
                 let mut status = 99;
-                let ch = sv2_ffi_extended_channel_new(a, &o, &mut status);
+                let ch = ext_new(a, &o, &mut status);
                 assert_eq!(status, expected, "extended, {rate}");
                 assert_eq!(ch.is_null(), expected != SV2_FFI_OK, "extended, {rate}");
                 sv2_ffi_extended_channel_free(ch);
                 let mut status = 99;
-                let ch = sv2_ffi_standard_channel_new(a, &o, &mut status);
+                let ch = std_new(a, &o, &mut status);
                 assert_eq!(status, expected, "standard, {rate}");
                 assert_eq!(ch.is_null(), expected != SV2_FFI_OK, "standard, {rate}");
                 sv2_ffi_standard_channel_free(ch);
             }
             let mut status = 99;
-            let ext = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
+            let ext = ext_new(a, &open(7, &easy), &mut status);
             assert!(!ext.is_null(), "{status}");
-            let std = sv2_ffi_standard_channel_new(a, &open(9, &easy), &mut status);
+            let std = std_new(a, &open(9, &easy), &mut status);
             assert!(!std.is_null(), "{status}");
             for (rate, expected) in rates {
                 assert_eq!(
@@ -905,9 +1042,17 @@ mod tests {
         let easy = [0xffu8; 32];
         let (prefix, suffix) = coinbase();
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             let mut status = 99;
-            let ch = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
+            let ch = ext_new(a, &open(7, &easy), &mut status);
             assert!(!ch.is_null(), "{status}");
             let mut job_id = 0;
             assert_eq!(
@@ -943,12 +1088,20 @@ mod tests {
         let (prefix, suffix) = coinbase();
         let path_hashes = [0x11u8; 64];
         unsafe {
-            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535, 0, [7u8; 16].as_ptr());
+            let a = sv2_ffi_extranonce_allocator_new(
+                [0xaa, 0xbb].as_ptr(),
+                2,
+                12,
+                65535,
+                0,
+                [7u8; 16].as_ptr(),
+                core::ptr::null_mut(),
+            );
             assert!(!a.is_null());
 
             // Extended server + client round-trip
             let mut status = 99;
-            let srv_ext = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
+            let srv_ext = ext_new(a, &open(7, &easy), &mut status);
             assert!(!srv_ext.is_null());
             assert_eq!(sv2_ffi_extended_channel_set_target(srv_ext, easy.as_ptr()), SV2_FFI_OK);
 
@@ -961,12 +1114,11 @@ mod tests {
                 user_identity: Sv2FfiBytes::from_slice(b"worker"),
                 nominal_hash_rate: 1.0e6,
                 target: easy.as_ptr(),
-                extranonce_prefix: Sv2FfiBytes::from_slice(&srv_pfx[..pfx_len]),
                 extranonce_size: roll_len,
                 max_past_jobs: 4,
                 no_version_rolling: false,
             };
-            let cli_ext = sv2_ffi_client_extended_channel_new(&cli_open, &mut status);
+            let cli_ext = cli_ext_new(&srv_pfx[..pfx_len], &cli_open, &mut status);
             assert!(!cli_ext.is_null());
             assert_eq!(status, SV2_FFI_OK);
             assert_eq!(
@@ -1001,10 +1153,7 @@ mod tests {
 
             // Rotate extranonce prefix before SetNewPrevHash: future job must retain captured prefix
             let rotated = [0xcc, 0xdd, 0x00, 0x01];
-            assert_eq!(
-                sv2_ffi_client_extended_channel_set_extranonce_prefix(cli_ext, rotated.as_ptr(), rotated.len() as u32),
-                SV2_FFI_OK
-            );
+            assert_eq!(cli_ext_set(cli_ext, &rotated), SV2_FFI_OK);
 
             let prev_hash = [0x42u8; 32];
             assert_eq!(
@@ -1091,17 +1240,16 @@ mod tests {
             assert_eq!(cli_acc.shares_rejected, 1);
 
             // Standard server + client round-trip (including group job conversion)
-            let srv_std = sv2_ffi_standard_channel_new(a, &open(9, &easy), &mut status);
+            let srv_std = std_new(a, &open(9, &easy), &mut status);
             assert!(!srv_std.is_null());
             assert_eq!(sv2_ffi_standard_channel_set_target(srv_std, easy.as_ptr()), SV2_FFI_OK);
             let std_pfx_len = sv2_ffi_standard_channel_extranonce_prefix(srv_std, srv_pfx.as_mut_ptr(), 32) as usize;
             let std_open = Sv2FfiClientChannelOpen {
                 channel_id: 9,
-                extranonce_prefix: Sv2FfiBytes::from_slice(&srv_pfx[..std_pfx_len]),
                 extranonce_size: 0,
                 ..cli_open
             };
-            let cli_std = sv2_ffi_client_standard_channel_new(&std_open, &mut status);
+            let cli_std = cli_std_new(&srv_pfx[..std_pfx_len], &std_open, &mut status);
             assert!(!cli_std.is_null());
 
             let (mut std_job_id, mut root) = (0u32, [0u8; 32]);
@@ -1305,13 +1453,12 @@ mod tests {
                 user_identity: Sv2FfiBytes::from_slice(b"grp.miner"),
                 nominal_hash_rate: 1.0e9,
                 target: target.as_ptr(),
-                extranonce_prefix: Sv2FfiBytes::from_slice(&pfx),
                 extranonce_size: 0,
                 max_past_jobs: 0,
                 no_version_rolling: false,
             };
             let mut status = 0;
-            let std = sv2_ffi_client_standard_channel_new(&open, &mut status);
+            let std = cli_std_new(&pfx, &open, &mut status);
             assert!(!std.is_null());
             // Give the standard channel the tip first via a future job + SetNewPrevHash,
             // then pass the group channel's activated Sv2FfiNewExtendedMiningJob straight in.

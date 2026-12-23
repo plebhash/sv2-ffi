@@ -10,17 +10,15 @@ use channels_sv2::chain_tip::ChainTip;
 use channels_sv2::client::share_accounting::{
     ShareAccounting, ShareValidationError, ShareValidationResult, UNKNOWN_ERROR_CODE,
 };
-use channels_sv2::extranonce_manager::ExtranoncePrefix;
 use mining_sv2::{
     NewExtendedMiningJobOwned, NewMiningJobOwned, SetNewPrevHashOwned,
     ERROR_CODE_SUBMIT_SHARES_INVALID_NON_ROLLABLE_VERSION_BIT,
 };
 
 use crate::channels::{
-    SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_SHARE_DUPLICATE, SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE,
-    SV2_FFI_ERR_SHARE_INVALID, SV2_FFI_ERR_SHARE_JOB_ID, SV2_FFI_ERR_SHARE_NO_CHAIN_TIP, SV2_FFI_ERR_SHARE_STALE,
-    SV2_FFI_ERR_SHARE_TARGET, SV2_FFI_ERR_SHARE_VERSION, SV2_FFI_ERR_SHARE_VERSION_BIT, SV2_FFI_SHARE_BLOCK,
-    SV2_FFI_SHARE_VALID,
+    SV2_FFI_ERR_SHARE_DUPLICATE, SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE, SV2_FFI_ERR_SHARE_INVALID,
+    SV2_FFI_ERR_SHARE_JOB_ID, SV2_FFI_ERR_SHARE_NO_CHAIN_TIP, SV2_FFI_ERR_SHARE_STALE, SV2_FFI_ERR_SHARE_TARGET,
+    SV2_FFI_ERR_SHARE_VERSION, SV2_FFI_ERR_SHARE_VERSION_BIT, SV2_FFI_SHARE_BLOCK, SV2_FFI_SHARE_VALID,
 };
 use crate::ffi::{input, obj, Sv2FfiBytes};
 use crate::messages::{Sv2FfiNewExtendedMiningJob, Sv2FfiNewMiningJob, Sv2FfiSetNewPrevHashMining};
@@ -50,8 +48,6 @@ pub struct Sv2FfiClientChannelOpen {
     /// `target` from Open{Extended,Standard}MiningChannel.Success: 32 bytes
     /// as on the wire
     pub target: *const u8,
-    /// `extranonce_prefix` from Open{Extended,Standard}MiningChannel.Success
-    pub extranonce_prefix: Sv2FfiBytes,
     /// Extended channels: `extranonce_size` (rollable bytes) from
     /// OpenExtendedMiningChannel.Success.  Ignored by
     /// `sv2_ffi_client_standard_channel_new()`.
@@ -153,26 +149,6 @@ pub struct Sv2FfiClientStandardJob {
     pub extranonce_prefix_len: u8,
     /// Share target for this job: 32 bytes as on the wire
     pub target: [u8; 32],
-}
-
-/// Build a wire `ExtranoncePrefix` from raw bytes.
-///
-/// # Safety
-/// `p` must be NULL (when `len` is 0) or point at `len` readable bytes.
-pub(crate) unsafe fn wire_prefix(p: *const u8, len: u32) -> Result<ExtranoncePrefix, i32> {
-    // SAFETY: forwarded to the caller
-    let raw = unsafe { input(p, len as usize)? };
-    ExtranoncePrefix::from_wire(raw.to_vec()).map_err(|_| SV2_FFI_ERR_CH_EXTRANONCE_SIZE)
-}
-
-/// Build a wire `ExtranoncePrefix` from a `Sv2FfiBytes` field.
-///
-/// # Safety
-/// `b` must describe readable memory.
-pub(crate) unsafe fn wire_prefix_bytes(b: &Sv2FfiBytes) -> Result<ExtranoncePrefix, i32> {
-    // SAFETY: forwarded to the caller
-    let raw = unsafe { b.as_slice()? };
-    ExtranoncePrefix::from_wire(raw.to_vec()).map_err(|_| SV2_FFI_ERR_CH_EXTRANONCE_SIZE)
 }
 
 /// Lay a job's variable length fields out back to back in the caller buffer

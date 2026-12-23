@@ -54,6 +54,18 @@ pub(crate) fn guard<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(on_panic)
 }
 
+/// Before a constructor runs: `*status` says the call did not return, which
+/// is what the caller reads when a panic was caught and NULL came back.
+///
+/// # Safety
+/// `status` must be NULL or writable.
+pub(crate) unsafe fn status_unset(status: *mut i32) {
+    if !status.is_null() {
+        // SAFETY: non-null, and writable as the caller vouches
+        unsafe { status.write(crate::SV2_FFI_ERR_INTERNAL) };
+    }
+}
+
 /// Run a body that reports failure as an error code and fold the result
 /// into the single i32 the C side sees.
 pub(crate) fn ret(r: Result<i32, i32>) -> i32 {

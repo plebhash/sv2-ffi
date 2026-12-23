@@ -8,6 +8,8 @@
 // succeeded.
 #![no_main]
 
+mod prefix;
+
 use libfuzzer_sys::fuzz_target;
 use sv2_ffi::*;
 
@@ -100,10 +102,6 @@ fuzz_target!(|data: &[u8]| {
             },
             nominal_hash_rate: 1.0e6,
             target: target.as_ptr(),
-            extranonce_prefix: Sv2FfiBytes {
-                data: init_pfx.as_ptr(),
-                len: init_pfx.len() as u32,
-            },
             extranonce_size: rollable,
             max_past_jobs: ((flags >> 1) & 7) as u32,
             no_version_rolling: flags & 0x08 != 0,
@@ -111,13 +109,17 @@ fuzz_target!(|data: &[u8]| {
         let mut status = 0;
         let (ext, std) = if extended {
             (
-                sv2_ffi_client_extended_channel_new(&open, &mut status),
+                prefix::with(prefix::wire(&init_pfx), |p| {
+                    sv2_ffi_client_extended_channel_new(p, &open, &mut status)
+                }),
                 core::ptr::null_mut(),
             )
         } else {
             (
                 core::ptr::null_mut(),
-                sv2_ffi_client_standard_channel_new(&open, &mut status),
+                prefix::with(prefix::wire(&init_pfx), |p| {
+                    sv2_ffi_client_standard_channel_new(p, &open, &mut status)
+                }),
             )
         };
         assert_ne!(status, SV2_FFI_ERR_INTERNAL);
@@ -143,9 +145,13 @@ fuzz_target!(|data: &[u8]| {
                     let n = inp.byte().unwrap_or(4) as usize % 35;
                     let pfx = inp.bytes(n).to_vec();
                     if extended {
-                        sv2_ffi_client_extended_channel_set_extranonce_prefix(ext, pfx.as_ptr(), pfx.len() as u32)
+                        prefix::with(prefix::wire(&pfx), |p| {
+                            sv2_ffi_client_extended_channel_set_extranonce_prefix(ext, p)
+                        })
                     } else {
-                        sv2_ffi_client_standard_channel_set_extranonce_prefix(std, pfx.as_ptr(), pfx.len() as u32)
+                        prefix::with(prefix::wire(&pfx), |p| {
+                            sv2_ffi_client_standard_channel_set_extranonce_prefix(std, p)
+                        })
                     }
                 }
                 2 => {

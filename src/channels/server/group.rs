@@ -124,6 +124,8 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_new(
     pool_tag_len: u32,
     status: *mut i32,
 ) -> *mut Sv2FfiGroupChannel {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
     guard(core::ptr::null_mut(), || {
         // SAFETY: forwarded to the caller
         let r = unsafe {
@@ -158,6 +160,8 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_new_for_job_declaration_client(
     miner_tag_len: u32,
     status: *mut i32,
 ) -> *mut Sv2FfiGroupChannel {
+    // SAFETY: forwarded to the caller
+    unsafe { crate::ffi::status_unset(status) };
     guard(core::ptr::null_mut(), || {
         // SAFETY: forwarded to the caller
         let r = unsafe {

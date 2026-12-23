@@ -16,9 +16,12 @@
 /*
  * Memory
  *   Buffers belong to the caller.  The Rust allocations a caller holds are
- *   the objects of the _new() functions, each released with its _free():
- *   a Sv2FfiNoise per connection, and in the channels API an allocator
- *   and a channel object per channel, which keeps the jobs it is given.
+ *   the objects of the _new() functions and the extranonce prefix objects
+ *   (_allocate_extended(), _allocate_standard(), _from_wire()), each
+ *   released with its _free():
+ *   a Sv2FfiNoise per connection, and in the channels API an allocator,
+ *   its prefix objects and a channel object per channel, which
+ *   keeps the jobs it is given.
  *   Nothing here keeps a pointer the caller passed in after returning.
  *
  * Return values
@@ -28,12 +31,14 @@
  *
  * Panics
  *   None reaches the caller.  A panic inside the library or the crates is
- *   caught and returned as SV2_FFI_ERR_INTERNAL (NULL from a constructor);
+ *   caught and returned as SV2_FFI_ERR_INTERNAL (NULL from a constructor, with that
+ *   code in *status when it has one);
  *   the object the call was made on must then be freed, not used again.
  *
  * Threads
- *   Objects share no state, except an allocator and the channels opened
- *   from it.  Each object, an allocator and its channels counting as one,
+ *   Objects share no state, except an allocator, its prefixes and the
+ *   channels that took them.  Each object, an allocator with its prefixes
+ *   and their channels counting as one,
  *   is used by one thread at a time and may move to another thread between
  *   calls.  That holds for a Sv2FfiNoise's encode and try_decode too: an
  *   error in either ends the whole session.
@@ -81,7 +86,7 @@
 
 // The call does not fit the session's state: a handshake step out of
 // order, a message before the handshake completed, or a session a failure
-// ended
+// ended.  Also an extranonce prefix object a channel has already taken
 #define SV2_FFI_ERR_STATE -5
 
 // A certificate's signature does not verify: it was not signed by this
@@ -589,6 +594,17 @@ typedef struct Sv2FfiExtendedChannel Sv2FfiExtendedChannel;
 // One extranonce allocator.  Opaque to C.
 typedef struct Sv2FfiExtranonceAllocator Sv2FfiExtranonceAllocator;
 
+// One extranonce prefix, on its way into a channel.  Opaque to C.
+//
+// The crate moves a prefix into the channel that gets it.  Here the call
+// that hands a prefix to a channel takes it out of its object, whatever
+// that call then returns: the object is left empty, good for nothing but
+// `sv2_ffi_extranonce_prefix_free()`, which it still needs.  Every other
+// function answers `SV2_FFI_ERR_STATE` for an empty object.  The call
+// leaves the prefix where it is only when it could not take it: for a
+// NULL object, an empty one, or one of the kind it does not accept.
+typedef struct Sv2FfiExtranoncePrefix Sv2FfiExtranoncePrefix;
+
 // One server group channel.  Opaque to C.
 typedef struct Sv2FfiGroupChannel Sv2FfiGroupChannel;
 
@@ -632,8 +648,6 @@ typedef struct Sv2FfiClientChannelOpen {
   // `target` from Open{Extended,Standard}MiningChannel.Success: 32 bytes
   // as on the wire
   const uint8_t *target;
-  // `extranonce_prefix` from Open{Extended,Standard}MiningChannel.Success
-  struct Sv2FfiBytes extranonce_prefix;
   // Extended channels: `extranonce_size` (rollable bytes) from
   // OpenExtendedMiningChannel.Success.  Ignored by
   // `sv2_ffi_client_standard_channel_new()`.
@@ -822,9 +836,10 @@ typedef struct Sv2FfiChannelOpen {
   float nominal_hash_rate;
   // `max_target` as sent: 32 bytes as on the wire
   const uint8_t *max_target;
-  // Extended channels: the rollable bytes asked for
-  // (`min_extranonce_size`); at most what the allocator leaves
-  uint16_t min_extranonce_size;
+  // Extended channels: the bytes the miner rolls.  What the prefix's
+  // allocator leaves (`sv2_ffi_extranonce_allocator_rollable_size()`)
+  // is the most that keeps within the allocator's extranonce length
+  uint16_t rollable_extranonce_size;
   // How many accepted shares one SubmitShares.Success acknowledges.
   // With 0 no accepted share ever fills a batch, and the shares are
   // acknowledged only when the server closes one
@@ -1342,16 +1357,26 @@ extern "C" {
 struct Sv2FfiBytes sv2_ffi_channel_error_code(int32_t status);
 
 // Open a client extended channel from an OpenExtendedMiningChannel.Success
-// reply.  Returns NULL with `*status` set on error (zero target is
-// `SV2_FFI_ERR_CH_TARGET`, extranonce prefix + rollable size above 32 bytes
-// is `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`, non-UTF-8 `user_identity` is
-// `SV2_FFI_ERR_INVALID`).  Free with
-// `sv2_ffi_client_extended_channel_free()`.
+// reply, with `prefix` (its `extranonce_prefix`, through
+// `sv2_ffi_extranonce_prefix_from_wire()`).  A proxy that sub-allocates the
+// extranonce space its upstream gave it passes an allocated prefix instead
+// (`sv2_ffi_extranonce_allocator_new_from_upstream_prefix()`, then
+// `sv2_ffi_extranonce_allocator_allocate_extended()`).  The call takes the
+// prefix out of its object whatever it returns.  Returns NULL with
+// `*status` set on error (zero target is `SV2_FFI_ERR_CH_TARGET`,
+// extranonce prefix + rollable size above 32 bytes is
+// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`, non-UTF-8 `user_identity` is
+// `SV2_FFI_ERR_INVALID`); the index of an allocated prefix then stays
+// reserved like a freed channel's.  Only a `prefix` that is NULL
+// (`SV2_FFI_ERR_INVALID`) or already taken (`SV2_FFI_ERR_STATE`) is left as
+// it was.  Free with `sv2_ffi_client_extended_channel_free()`.
 //
 // # Safety
-// `o` must point at a record whose byte fields describe readable memory and
-// whose `target` points at 32 bytes, and `status` must be NULL or writable.
-struct Sv2FfiClientExtendedChannel *sv2_ffi_client_extended_channel_new(const struct Sv2FfiClientChannelOpen *o,
+// `prefix` must be NULL or a live prefix, `o` must point at a record whose
+// byte fields describe readable memory and whose `target` points at 32
+// bytes, and `status` must be NULL or writable.
+struct Sv2FfiClientExtendedChannel *sv2_ffi_client_extended_channel_new(struct Sv2FfiExtranoncePrefix *prefix,
+                                                                        const struct Sv2FfiClientChannelOpen *o,
                                                                         int32_t *status);
 
 // Free a client extended channel.
@@ -1371,17 +1396,21 @@ int32_t sv2_ffi_client_extended_channel_extranonce_prefix(const struct Sv2FfiCli
                                                           uint8_t *out,
                                                           uint32_t cap);
 
-// SetExtranoncePrefix: replace the channel's extranonce prefix.  Jobs
+// SetExtranoncePrefix: give the channel the new `prefix`, of either
+// kind, which the call takes out of its object whatever it returns.  Jobs
 // received before this call keep the prefix bytes they were created under;
-// new jobs use `prefix`.  Refused with `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` if
-// `prefix_len` plus the channel's rollable extranonce size exceeds 32 bytes.
+// new jobs use the new one.  The previous prefix, when it holds an index in
+// an allocator, is not released here: the channel keeps it for as long as
+// a future, active or past job created under it remains.  Refused with
+// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the prefix and the channel's rollable bytes together exceeds 32
+// bytes; the channel is left unchanged.  A `prefix` that is NULL
+// (`SV2_FFI_ERR_INVALID`) or already taken (`SV2_FFI_ERR_STATE`) is left as
+// it was.
 //
 // # Safety
-// `ch` must be a live channel and `prefix` must point at `prefix_len`
-// readable bytes (or be NULL when `prefix_len` is 0).
+// `ch` must be a live channel and `prefix` NULL or a live prefix.
 int32_t sv2_ffi_client_extended_channel_set_extranonce_prefix(struct Sv2FfiClientExtendedChannel *ch,
-                                                              const uint8_t *prefix,
-                                                              uint32_t prefix_len);
+                                                              struct Sv2FfiExtranoncePrefix *prefix);
 
 // The channel's rollable extranonce size in bytes, or
 // `SV2_FFI_ERR_INVALID` when `ch` is NULL.
@@ -1523,7 +1552,7 @@ int32_t sv2_ffi_client_extended_channel_user_identity(const struct Sv2FfiClientE
 // How many leading bytes of the channel's extranonce prefix are its
 // upstream's, or `SV2_FFI_ERR_INVALID`: all of a prefix given as bytes,
 // and the upstream part of one that came from an allocator
-// (`sv2_ffi_client_extended_channel_new_with_allocator()`).
+// (`sv2_ffi_extranonce_allocator_allocate_extended()`).
 //
 // # Safety
 // `ch` must be a live channel.
@@ -1762,37 +1791,6 @@ int32_t sv2_ffi_client_extended_channel_rejected_shares(const struct Sv2FfiClien
                                                         uint32_t cap,
                                                         uint32_t *count);
 
-// Open a client extended channel whose extranonce prefix comes from
-// `allocator` and not from `o.extranonce_prefix`, which is not read: for a
-// proxy that sub-allocates the extranonce space its upstream gave it
-// (`sv2_ffi_extranonce_allocator_new_from_upstream_prefix()`).  The prefix
-// is allocated for `o.extranonce_size` rollable bytes, which the allocator
-// has to leave room for.  Otherwise as
-// `sv2_ffi_client_extended_channel_new()`, with the allocator's refusals
-// (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`).  A request
-// the channel refuses once its prefix is allocated has used that prefix all
-// the same: it stays reserved in the allocator like a freed channel's.
-//
-// # Safety
-// As `sv2_ffi_client_extended_channel_new()`; `allocator` must be a live
-// allocator.
-struct Sv2FfiClientExtendedChannel *sv2_ffi_client_extended_channel_new_with_allocator(struct Sv2FfiExtranonceAllocator *allocator,
-                                                                                       const struct Sv2FfiClientChannelOpen *o,
-                                                                                       int32_t *status);
-
-// Give the channel a new extranonce prefix from `allocator`, as
-// `sv2_ffi_client_extended_channel_set_extranonce_prefix()` does with bytes.
-// The previous prefix, when it came from an allocator too, is not
-// released here: its slot stays reserved for as long as a future, active
-// or past job created under it remains.  `SV2_FFI_ERR_CH_CAPACITY` and
-// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` as the allocator refuses, with nothing
-// allocated.
-//
-// # Safety
-// `ch` must be a live channel and `allocator` a live allocator.
-int32_t sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(struct Sv2FfiClientExtendedChannel *ch,
-                                                                             struct Sv2FfiExtranonceAllocator *allocator);
-
 // The channel's id, written to `*out`.
 //
 // # Safety
@@ -1975,17 +1973,23 @@ int32_t sv2_ffi_client_group_channel_future_job_ids(const struct Sv2FfiClientGro
                                                     uint32_t *needed);
 
 // Open a client standard channel from an OpenStandardMiningChannel.Success
-// reply.  Ignores `o->extranonce_size` and `o->no_version_rolling`.
+// reply, with `prefix` as for `sv2_ffi_client_extended_channel_new()`
+// (an allocated one from `sv2_ffi_extranonce_allocator_allocate_standard()`),
+// which the call takes out of its object whatever it returns.  Ignores
+// `o->extranonce_size` and `o->no_version_rolling`.
 // Returns NULL with `*status` set on error (zero target is
-// `SV2_FFI_ERR_CH_TARGET`, extranonce prefix above 32 bytes is
-// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`, non-UTF-8 `user_identity` is
-// `SV2_FFI_ERR_INVALID`).  Free with
-// `sv2_ffi_client_standard_channel_free()`.
+// `SV2_FFI_ERR_CH_TARGET`, non-UTF-8 `user_identity` is
+// `SV2_FFI_ERR_INVALID`); the index of an allocated prefix then stays
+// reserved like a freed channel's.  Only a `prefix` that is NULL
+// (`SV2_FFI_ERR_INVALID`) or already taken (`SV2_FFI_ERR_STATE`) is left as
+// it was.  Free with `sv2_ffi_client_standard_channel_free()`.
 //
 // # Safety
-// `o` must point at a record whose byte fields describe readable memory and
-// whose `target` points at 32 bytes, and `status` must be NULL or writable.
-struct Sv2FfiClientStandardChannel *sv2_ffi_client_standard_channel_new(const struct Sv2FfiClientChannelOpen *o,
+// `prefix` must be NULL or a live prefix, `o` must point at a record whose
+// byte fields describe readable memory and whose `target` points at 32
+// bytes, and `status` must be NULL or writable.
+struct Sv2FfiClientStandardChannel *sv2_ffi_client_standard_channel_new(struct Sv2FfiExtranoncePrefix *prefix,
+                                                                        const struct Sv2FfiClientChannelOpen *o,
                                                                         int32_t *status);
 
 // Free a client standard channel.
@@ -2004,17 +2008,20 @@ int32_t sv2_ffi_client_standard_channel_extranonce_prefix(const struct Sv2FfiCli
                                                           uint8_t *out,
                                                           uint32_t cap);
 
-// SetExtranoncePrefix: replace the channel's extranonce prefix.  Jobs
+// SetExtranoncePrefix: give the channel the new `prefix`, of either
+// kind, which the call takes out of its object whatever it returns.  Jobs
 // received before this call keep the prefix bytes they were created under;
-// new jobs use `prefix`.  Refused with `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` if
-// `prefix_len` exceeds 32 bytes.
+// new jobs use the new one.  The previous prefix, when it holds an index in
+// an allocator, is not released here: the channel keeps it for as long as
+// a future, active or past job created under it remains.  (The crate
+// refuses a prefix above 32 bytes, which no prefix object is.)  A `prefix` that is NULL
+// (`SV2_FFI_ERR_INVALID`) or already taken (`SV2_FFI_ERR_STATE`) is left as
+// it was.
 //
 // # Safety
-// `ch` must be a live channel and `prefix` must point at `prefix_len`
-// readable bytes (or be NULL when `prefix_len` is 0).
+// `ch` must be a live channel and `prefix` NULL or a live prefix.
 int32_t sv2_ffi_client_standard_channel_set_extranonce_prefix(struct Sv2FfiClientStandardChannel *ch,
-                                                              const uint8_t *prefix,
-                                                              uint32_t prefix_len);
+                                                              struct Sv2FfiExtranoncePrefix *prefix);
 
 // As `sv2_ffi_client_extended_channel_target()`.
 //
@@ -2123,7 +2130,7 @@ int32_t sv2_ffi_client_standard_channel_user_identity(const struct Sv2FfiClientS
 // How many leading bytes of the channel's extranonce prefix are its
 // upstream's, or `SV2_FFI_ERR_INVALID`: all of a prefix given as bytes,
 // and the upstream part of one that came from an allocator
-// (`sv2_ffi_client_standard_channel_new_with_allocator()`).
+// (`sv2_ffi_extranonce_allocator_allocate_standard()`).
 //
 // # Safety
 // `ch` must be a live channel.
@@ -2295,36 +2302,6 @@ int32_t sv2_ffi_client_standard_channel_rejected_shares(const struct Sv2FfiClien
                                                         uint32_t cap,
                                                         uint32_t *count);
 
-// Open a client standard channel whose extranonce prefix comes from
-// `allocator` and not from `o.extranonce_prefix`, which is not read: for
-// a proxy that sub-allocates the extranonce space its upstream gave it
-// (`sv2_ffi_extranonce_allocator_new_from_upstream_prefix()`).  The prefix
-// is allocated for the whole extranonce, as for a server standard channel.
-// Otherwise as `sv2_ffi_client_standard_channel_new()`, with the allocator's
-// refusal (`SV2_FFI_ERR_CH_CAPACITY`).
-// A request the channel refuses once its prefix is allocated has used
-// that prefix all the same: it stays reserved in the allocator like a
-// freed channel's.
-//
-// # Safety
-// As `sv2_ffi_client_standard_channel_new()`; `allocator` must be a live
-// allocator.
-struct Sv2FfiClientStandardChannel *sv2_ffi_client_standard_channel_new_with_allocator(struct Sv2FfiExtranonceAllocator *allocator,
-                                                                                       const struct Sv2FfiClientChannelOpen *o,
-                                                                                       int32_t *status);
-
-// Give the channel a new extranonce prefix from `allocator`, as
-// `sv2_ffi_client_standard_channel_set_extranonce_prefix()` does with bytes.
-// The previous prefix, when it came from an allocator too, is not
-// released here: its slot stays reserved for as long as a future, active
-// or past job created under it remains.  `SV2_FFI_ERR_CH_CAPACITY` when the
-// allocator has none left, with nothing allocated.
-//
-// # Safety
-// `ch` must be a live channel and `allocator` a live allocator.
-int32_t sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(struct Sv2FfiClientStandardChannel *ch,
-                                                                             struct Sv2FfiExtranonceAllocator *allocator);
-
 // The channel's id, written to `*out`.
 //
 // # Safety
@@ -2334,8 +2311,8 @@ int32_t sv2_ffi_client_standard_channel_id(const struct Sv2FfiClientStandardChan
 
 // Create an allocator for extranonces of `total_extranonce_len` bytes
 // (at most 32) that start with the `local_prefix_len` bytes at
-// `local_prefix` and have room for `max_channels` channels: the open ones
-// and the freed ones whose prefix is still reserved (see
+// `local_prefix` and have room for `max_channels` prefixes: the ones held,
+// by a channel or by their own object, and the freed ones still reserved (see
 // `sv2_ffi_extranonce_allocator_set_prev_hash()`).  The index of each
 // prefix, and the `random_len` bytes (0 for none) that follow it, derive
 // from `seed` (16 bytes), so that a client cannot tell which prefix its
@@ -2348,21 +2325,26 @@ int32_t sv2_ffi_client_standard_channel_id(const struct Sv2FfiClientStandardChan
 // cannot make it hard, whatever the seed.  The random bytes are what makes
 // a prefix a client has searched before unlikely to come up again on an
 // index: one time in 256^`random_len`, so with 0 prefixes differ by their
-// index alone.  Returns NULL for a NULL `seed`, when the prefix, the index
-// and the random bytes do not fit, or when `max_channels` is 0.  Free with
-// `sv2_ffi_extranonce_allocator_free()` after every channel opened through
-// it.
+// index alone.  Returns NULL with `*status` set: `SV2_FFI_ERR_INVALID` for
+// a NULL `seed`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when
+// `total_extranonce_len` is above 32 or the prefix, the index and the
+// random bytes do not fit in it, and `SV2_FFI_ERR_CH_CAPACITY` when
+// `max_channels` is 0.  A `local_prefix_len` above 32 is
+// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` before anything else is looked at, the
+// prefix included.  Free with
+// `sv2_ffi_extranonce_allocator_free()`.
 //
 // # Safety
 // `local_prefix` must point at `local_prefix_len` readable bytes, or be
-// NULL when that is 0, and `seed` must be NULL or point at 16 readable
-// bytes.
+// NULL when that is 0, `seed` must be NULL or point at 16 readable
+// bytes, and `status` must be NULL or writable.
 struct Sv2FfiExtranonceAllocator *sv2_ffi_extranonce_allocator_new(const uint8_t *local_prefix,
                                                                    uint32_t local_prefix_len,
                                                                    uint8_t total_extranonce_len,
                                                                    uint32_t max_channels,
                                                                    uint8_t random_len,
-                                                                   const uint8_t *seed);
+                                                                   const uint8_t *seed,
+                                                                   int32_t *status);
 
 // As `sv2_ffi_extranonce_allocator_new()`, for a proxy: every prefix
 // starts with the `upstream_prefix_len` bytes at `upstream_prefix`, the
@@ -2379,15 +2361,17 @@ struct Sv2FfiExtranonceAllocator *sv2_ffi_extranonce_allocator_new_from_upstream
                                                                                         uint8_t total_extranonce_len,
                                                                                         uint32_t max_channels,
                                                                                         uint8_t random_len,
-                                                                                        const uint8_t *seed);
+                                                                                        const uint8_t *seed,
+                                                                                        int32_t *status);
 
 // # Safety
 // `a` must be NULL or a pointer from `sv2_ffi_extranonce_allocator_new()`,
-// not freed before, with no channel opened through it still alive.
+// not freed before.  Its prefixes, and the channels that took them, may
+// outlive it: they hold nothing of it any more.
 void sv2_ffi_extranonce_allocator_free(struct Sv2FfiExtranonceAllocator *a);
 
-// The rollable bytes an extended channel of this allocator gets, or
-// `SV2_FFI_ERR_INVALID`.
+// The rollable bytes the allocator leaves after an extended channel's
+// prefix, or `SV2_FFI_ERR_INVALID`.
 //
 // # Safety
 // `a` must be a live allocator.
@@ -2405,7 +2389,7 @@ int32_t sv2_ffi_extranonce_allocator_rollable_size(const struct Sv2FfiExtranonce
 // tracked `prev_hash` does not make room for another one, so the prefixes
 // dropped under two that keep replacing each other stay reserved.  Until
 // it is released a prefix counts against `max_channels`: an allocator that
-// is never told a new `prev_hash` runs out, and opening a channel fails
+// is never told a new `prev_hash` runs out, and allocating a prefix fails
 // with `SV2_FFI_ERR_CH_CAPACITY`.
 //
 // There is one window for all the channels of the allocator, whichever
@@ -2424,11 +2408,12 @@ int32_t sv2_ffi_extranonce_allocator_rollable_size(const struct Sv2FfiExtranonce
 int32_t sv2_ffi_extranonce_allocator_set_prev_hash(struct Sv2FfiExtranonceAllocator *a,
                                                    const uint8_t *prev_hash);
 
-// The number of prefixes no channel holds any more that are still
-// reserved, written to `*out`: those of freed channels and of requests a
-// channel refused, which `sv2_ffi_extranonce_allocator_set_prev_hash()`
-// has not released yet.  With the channels that are open, they add up to
-// what counts against `max_channels`.
+// The number of dropped prefixes that are still reserved, written to
+// `*out`: those of freed channels, of requests a channel refused and of
+// prefix objects freed with no channel having taken them, which
+// `sv2_ffi_extranonce_allocator_set_prev_hash()` has not released yet.
+// With the prefixes that are held, they add up to what counts against
+// `max_channels`.
 //
 // # Safety
 // `a` must be a live allocator and `out` must be writable.
@@ -2442,7 +2427,8 @@ int32_t sv2_ffi_extranonce_allocator_reserved_count(const struct Sv2FfiExtranonc
 // `a` must be a live allocator.
 int32_t sv2_ffi_extranonce_allocator_random_len(const struct Sv2FfiExtranonceAllocator *a);
 
-// The number of prefixes held by a channel, written to `*out`.
+// The number of prefixes held, written to `*out`: allocated and not
+// dropped yet, whether a channel or their own object has them.
 //
 // # Safety
 // `a` must be a live allocator and `out` must be writable.
@@ -2527,29 +2513,147 @@ int32_t sv2_ffi_extranonce_allocator_set_upstream_prefix(struct Sv2FfiExtranonce
                                                          const uint8_t *upstream_prefix,
                                                          uint32_t len);
 
-// Open an extended channel with a prefix from `allocator`; the miner rolls
-// the allocator's rollable bytes (`sv2_ffi_extranonce_allocator_rollable_size()`).
-// Version rolling is allowed unless `no_version_rolling` is set.  The
-// channel's target is the crate's, from the nominal hashrate and
-// `expected_shares_per_minute`: read it with
+// Allocate a prefix for an extended channel: `full_prefix_len` bytes
+// (`sv2_ffi_extranonce_allocator_full_prefix_len()`).  `min_rollable_size`
+// is the least rollable bytes the miner asked for (`min_extranonce_size`
+// of OpenExtendedMiningChannel), which the allocator has to leave
+// (`sv2_ffi_extranonce_allocator_rollable_size()`).  Returns NULL with
+// `*status` set when the allocator refuses: `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`
+// for a `min_rollable_size` it does not leave, `SV2_FFI_ERR_CH_CAPACITY`
+// when it has no free index; nothing was allocated then.
+//
+// The prefix holds its index in the allocator from here on, whether a
+// channel ever gets it or not, and for as long as that channel has a job
+// created under it.  Once freed, by itself or with its channel, the index
+// stays reserved until `sv2_ffi_extranonce_allocator_set_prev_hash()`
+// releases it.  Free with `sv2_ffi_extranonce_prefix_free()`, also after a
+// channel has taken it.
+//
+// # Safety
+// `a` must be a live allocator and `status` must be NULL or writable.
+struct Sv2FfiExtranoncePrefix *sv2_ffi_extranonce_allocator_allocate_extended(struct Sv2FfiExtranonceAllocator *a,
+                                                                              uint32_t min_rollable_size,
+                                                                              int32_t *status);
+
+// Allocate a prefix for a standard channel: the whole extranonce
+// (`sv2_ffi_extranonce_allocator_total_extranonce_len()` bytes), with the
+// rollable part zero.  Otherwise as
+// `sv2_ffi_extranonce_allocator_allocate_extended()`, with
+// `SV2_FFI_ERR_CH_CAPACITY` as the allocator's one refusal.
+//
+// # Safety
+// `a` must be a live allocator and `status` must be NULL or writable.
+struct Sv2FfiExtranoncePrefix *sv2_ffi_extranonce_allocator_allocate_standard(struct Sv2FfiExtranonceAllocator *a,
+                                                                              int32_t *status);
+
+// A prefix from the `len` bytes an upstream assigned: `extranonce_prefix`
+// of OpenExtendedMiningChannel.Success, OpenStandardMiningChannel.Success
+// or SetExtranoncePrefix.  It holds no index in any allocator, and only
+// client channels take it.  Returns NULL with `*status` set to
+// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` for more than 32 bytes, which are not
+// read.  Free with `sv2_ffi_extranonce_prefix_free()`, also after a
+// channel has taken it.
+//
+// # Safety
+// `prefix` must point at `len` readable bytes, or be NULL when `len` is
+// 0, and `status` must be NULL or writable.
+struct Sv2FfiExtranoncePrefix *sv2_ffi_extranonce_prefix_from_wire(const uint8_t *prefix,
+                                                                   uint32_t len,
+                                                                   int32_t *status);
+
+// Free a prefix object.  One a channel has not taken gives up its index
+// in the allocator, as a freed channel's does.
+//
+// # Safety
+// `p` must be NULL or a pointer from
+// `sv2_ffi_extranonce_allocator_allocate_extended()`,
+// `sv2_ffi_extranonce_allocator_allocate_standard()` or
+// `sv2_ffi_extranonce_prefix_from_wire()`, not freed before.
+void sv2_ffi_extranonce_prefix_free(struct Sv2FfiExtranoncePrefix *p);
+
+// The bytes of the prefix, copied to `out`.  Returns their length, 0 for
+// a prefix of no bytes, or `SV2_FFI_ERR_OVERFLOW` when `cap` is too small (32
+// always fits).
+//
+// # Safety
+// `p` must be a live prefix and `out` must point at `cap` writable bytes.
+int32_t sv2_ffi_extranonce_prefix_bytes(const struct Sv2FfiExtranoncePrefix *p,
+                                        uint8_t *out,
+                                        uint32_t cap);
+
+// How many bytes at the start of the prefix an upstream assigned: all of
+// them for one from `sv2_ffi_extranonce_prefix_from_wire()`, and for an
+// allocated one the upstream prefix of its allocator at the time.  A proxy
+// cuts a prefix there to tell the bytes its upstream made from its own.
+//
+// # Safety
+// `p` must be a live prefix.
+int32_t sv2_ffi_extranonce_prefix_upstream_prefix_len(const struct Sv2FfiExtranoncePrefix *p);
+
+// Turn an allocated prefix into the wider kind, which
+// `sv2_ffi_extranonce_prefix_set_upstream_prefix()` and
+// `sv2_ffi_extranonce_prefix_holds_allocator_slot()` work on.  It keeps its
+// bytes and its index in the allocator, but there is no way back: a server
+// channel refuses it from here on.  `SV2_FFI_ERR_INVALID` for a prefix
+// that already is of that kind, which is left as it is.
+//
+// # Safety
+// `p` must be a live prefix.
+int32_t sv2_ffi_extranonce_prefix_from_allocated(struct Sv2FfiExtranoncePrefix *p);
+
+// Replace the upstream part of a prefix no channel has with the `len`
+// bytes at `upstream_prefix`, keeping what follows it and the index in
+// the allocator.  A prefix from `sv2_ffi_extranonce_prefix_from_wire()` is
+// upstream bytes alone, so all of it is replaced.
+// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` leaves the prefix unchanged when it
+// would exceed 32 bytes, and `SV2_FFI_ERR_INVALID` is for an allocated
+// prefix, which the crate has no such call for (see
+// `sv2_ffi_extranonce_prefix_from_allocated()`).  The prefix of a channel
+// is changed through the channel's `_set_upstream_extranonce_prefix()`.
+//
+// # Safety
+// `p` must be a live prefix and `upstream_prefix` must point at `len`
+// readable bytes, or be NULL when `len` is 0.
+int32_t sv2_ffi_extranonce_prefix_set_upstream_prefix(struct Sv2FfiExtranoncePrefix *p,
+                                                      const uint8_t *upstream_prefix,
+                                                      uint32_t len);
+
+// 1 when the prefix holds an index in an allocator that still exists, 0
+// when it does not: one from `sv2_ffi_extranonce_prefix_from_wire()`, or
+// one whose allocator was freed.  `SV2_FFI_ERR_INVALID` for an allocated
+// prefix, as `sv2_ffi_extranonce_prefix_set_upstream_prefix()`.
+//
+// # Safety
+// `p` must be a live prefix.
+int32_t sv2_ffi_extranonce_prefix_holds_allocator_slot(const struct Sv2FfiExtranoncePrefix *p);
+
+// Open an extended channel with `prefix`, an allocated one
+// (`sv2_ffi_extranonce_allocator_allocate_extended()`), which the call
+// takes out of its object whatever it returns; the miner rolls
+// `o.rollable_extranonce_size` bytes.  Version rolling is allowed unless
+// `no_version_rolling` is set.  The channel's target is the crate's, from
+// the nominal hashrate and `expected_shares_per_minute`: read it with
 // `sv2_ffi_extended_channel_target()` for OpenExtendedMiningChannel.Success.
-// Returns NULL with `*status` set when the request is refused, including
+// Returns NULL with `*status` set when the request is refused:
 // `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8, which
-// comes from the miner.  A request the channel refuses once its prefix is
-// allocated (`SV2_FFI_ERR_CH_MAX_TARGET`, `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`,
-// and `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` for a `pool_tag` that leaves the
-// coinbase scriptSig no room for the extranonce)
-// has used that prefix all the same: it stays reserved in the allocator
-// like a freed channel's (stratum-mining/stratum#2577).  One the allocator
-// refuses (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`)
-// has not.
+// comes from the miner, `SV2_FFI_ERR_CH_MAX_TARGET`,
+// `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`, and
+// `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the prefix and the rollable bytes
+// do not fit the coinbase scriptSig next to `pool_tag`.  The crate does not
+// check here that the prefix and the rollable bytes stay within 32 bytes
+// together, as it does for a new prefix later: that is the caller's.  A
+// refused request has
+// used the prefix all the same: its index stays reserved in the allocator
+// like a freed channel's (stratum-mining/stratum#2577).  Only a `prefix`
+// that is NULL, not an allocated one (both `SV2_FFI_ERR_INVALID`) or
+// already taken (`SV2_FFI_ERR_STATE`) is left as it was.
 // Free with `sv2_ffi_extended_channel_free()`.
 //
 // # Safety
-// `allocator` must be a live allocator, `o` must point at a record whose
+// `prefix` must be NULL or a live prefix, `o` must point at a record whose
 // byte fields describe readable memory and whose `max_target` points at 32
 // bytes, and `status` must be NULL or writable.
-struct Sv2FfiExtendedChannel *sv2_ffi_extended_channel_new(struct Sv2FfiExtranonceAllocator *allocator,
+struct Sv2FfiExtendedChannel *sv2_ffi_extended_channel_new(struct Sv2FfiExtranoncePrefix *prefix,
                                                            const struct Sv2FfiChannelOpen *o,
                                                            int32_t *status);
 
@@ -2764,7 +2868,7 @@ int32_t sv2_ffi_extended_channel_close_partial_share_batch(struct Sv2FfiExtended
 // # Safety
 // As `sv2_ffi_extended_channel_new()`; `miner_tag` must point at
 // `miner_tag_len` readable bytes, or be NULL when that is 0.
-struct Sv2FfiExtendedChannel *sv2_ffi_extended_channel_new_for_job_declaration_client(struct Sv2FfiExtranonceAllocator *allocator,
+struct Sv2FfiExtendedChannel *sv2_ffi_extended_channel_new_for_job_declaration_client(struct Sv2FfiExtranoncePrefix *prefix,
                                                                                       const struct Sv2FfiChannelOpen *o,
                                                                                       bool has_pool_tag,
                                                                                       const uint8_t *miner_tag,
@@ -2849,23 +2953,24 @@ int32_t sv2_ffi_extended_channel_rollable_extranonce_size(const struct Sv2FfiExt
 // `ch` must be a live channel.
 int32_t sv2_ffi_extended_channel_full_extranonce_size(const struct Sv2FfiExtendedChannel *ch);
 
-// SetExtranoncePrefix: give the channel a new prefix from `allocator`.
+// SetExtranoncePrefix: give the channel the new `prefix`, an allocated
+// one, which the call takes out of its object whatever it returns.
 // The jobs that follow use it; the ones created before keep theirs, and
 // shares on them are validated with it.  The previous prefix is not
 // released here: the channel keeps it for as long as a job created under
 // it can take shares.  `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the new prefix
 // and the rollable bytes would exceed 32 bytes, and
 // `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when they would not fit the coinbase
-// scriptSig; the channel is left unchanged, and the prefix that was
-// allocated stays reserved like a freed channel's.  When the allocator
-// itself refuses (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`)
-// nothing was allocated.  Read the new prefix
+// scriptSig; the channel is left unchanged, and the index of the refused
+// prefix stays reserved like a freed channel's.  A `prefix` that is NULL,
+// not an allocated one (both `SV2_FFI_ERR_INVALID`) or already taken
+// (`SV2_FFI_ERR_STATE`) is left as it was.  Read the new prefix
 // with `sv2_ffi_extended_channel_extranonce_prefix()`.
 //
 // # Safety
-// `ch` must be a live channel and `allocator` a live allocator.
+// `ch` must be a live channel and `prefix` NULL or a live prefix.
 int32_t sv2_ffi_extended_channel_set_extranonce_prefix(struct Sv2FfiExtendedChannel *ch,
-                                                       struct Sv2FfiExtranonceAllocator *allocator);
+                                                       struct Sv2FfiExtranoncePrefix *prefix);
 
 // For a proxy whose own upstream changed its extranonce prefix: replace
 // the upstream part of the channel's prefix with the `len` bytes at
@@ -3463,22 +3568,23 @@ int32_t sv2_ffi_group_channel_job_origin_template(const struct Sv2FfiGroupChanne
                                                   uint32_t cap,
                                                   uint32_t *needed);
 
-// Open a standard channel with a prefix from `allocator`: the whole
-// extranonce, with the rollable part zero.  The channel's target is the
-// crate's, as for `sv2_ffi_extended_channel_new()`: read it with
+// Open a standard channel with `prefix`, an allocated one
+// (`sv2_ffi_extranonce_allocator_allocate_standard()`): the whole
+// extranonce, with the rollable part zero.  The call takes the prefix out
+// of its object whatever it returns.  `o.rollable_extranonce_size` is not
+// read.  The channel's target is the crate's, as for
+// `sv2_ffi_extended_channel_new()`: read it with
 // `sv2_ffi_standard_channel_target()` for OpenStandardMiningChannel.Success.
-// Returns NULL with `*status` set when the request is refused, including
-// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8.  A
-// request the channel refuses once its prefix is allocated has used that
-// prefix all the same, with the same codes as for
-// `sv2_ffi_extended_channel_new()`.  Free with
+// Returns NULL with `*status` set when the request is refused, with the
+// same codes as for `sv2_ffi_extended_channel_new()`, and the same goes
+// for what becomes of the prefix.  Free with
 // `sv2_ffi_standard_channel_free()`.
 //
 // # Safety
-// `allocator` must be a live allocator, `o` must point at a record whose
+// `prefix` must be NULL or a live prefix, `o` must point at a record whose
 // byte fields describe readable memory and whose `max_target` points at 32
 // bytes, and `status` must be NULL or writable.
-struct Sv2FfiStandardChannel *sv2_ffi_standard_channel_new(struct Sv2FfiExtranonceAllocator *allocator,
+struct Sv2FfiStandardChannel *sv2_ffi_standard_channel_new(struct Sv2FfiExtranoncePrefix *prefix,
                                                            const struct Sv2FfiChannelOpen *o,
                                                            int32_t *status);
 
@@ -3608,7 +3714,7 @@ int32_t sv2_ffi_standard_channel_close_partial_share_batch(struct Sv2FfiStandard
 // # Safety
 // As `sv2_ffi_standard_channel_new()`; `miner_tag` must point at
 // `miner_tag_len` readable bytes, or be NULL when that is 0.
-struct Sv2FfiStandardChannel *sv2_ffi_standard_channel_new_for_job_declaration_client(struct Sv2FfiExtranonceAllocator *allocator,
+struct Sv2FfiStandardChannel *sv2_ffi_standard_channel_new_for_job_declaration_client(struct Sv2FfiExtranoncePrefix *prefix,
                                                                                       const struct Sv2FfiChannelOpen *o,
                                                                                       bool has_pool_tag,
                                                                                       const uint8_t *miner_tag,
@@ -3679,22 +3785,23 @@ int32_t sv2_ffi_standard_channel_stable_hashrate(const struct Sv2FfiStandardChan
 int32_t sv2_ffi_standard_channel_requested_max_target(const struct Sv2FfiStandardChannel *ch,
                                                       uint8_t *out);
 
-// SetExtranoncePrefix: give the channel a new prefix from `allocator`.
+// SetExtranoncePrefix: give the channel the new `prefix`, an allocated
+// one, which the call takes out of its object whatever it returns.
 // The jobs that follow use it; the ones created before keep theirs, and
 // shares on them are validated with it.  The previous prefix is not
 // released here: the channel keeps it for as long as a job created under
-// it can take shares.  `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the new prefix
-// would exceed 32 bytes, and `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when it would
-// not fit the coinbase scriptSig; the channel is left unchanged, and the
-// prefix that was allocated stays reserved like a freed channel's.  When
-// the allocator itself refuses (`SV2_FFI_ERR_CH_CAPACITY`) nothing was
-// allocated.  Read the new prefix
-// with `sv2_ffi_standard_channel_extranonce_prefix()`.
+// it can take shares.  `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the new prefix
+// would not fit the coinbase scriptSig (the crate also refuses one above
+// 32 bytes, which no prefix object is); the channel is left unchanged, and the
+// index of the refused prefix stays reserved like a freed channel's.  A
+// `prefix` that is NULL, not an allocated one (both `SV2_FFI_ERR_INVALID`)
+// or already taken (`SV2_FFI_ERR_STATE`) is left as it was.  Read the new
+// prefix with `sv2_ffi_standard_channel_extranonce_prefix()`.
 //
 // # Safety
-// `ch` must be a live channel and `allocator` a live allocator.
+// `ch` must be a live channel and `prefix` NULL or a live prefix.
 int32_t sv2_ffi_standard_channel_set_extranonce_prefix(struct Sv2FfiStandardChannel *ch,
-                                                       struct Sv2FfiExtranonceAllocator *allocator);
+                                                       struct Sv2FfiExtranoncePrefix *prefix);
 
 // For a proxy whose own upstream changed its extranonce prefix: replace
 // the upstream part of the channel's prefix with the `len` bytes at

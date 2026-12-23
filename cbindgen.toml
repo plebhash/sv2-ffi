@@ -23,9 +23,12 @@ after_includes = """
 /*
  * Memory
  *   Buffers belong to the caller.  The Rust allocations a caller holds are
- *   the objects of the _new() functions, each released with its _free():
- *   a Sv2FfiNoise per connection, and in the channels API an allocator
- *   and a channel object per channel, which keeps the jobs it is given.
+ *   the objects of the _new() functions and the extranonce prefix objects
+ *   (_allocate_extended(), _allocate_standard(), _from_wire()), each
+ *   released with its _free():
+ *   a Sv2FfiNoise per connection, and in the channels API an allocator,
+ *   its prefix objects and a channel object per channel, which
+ *   keeps the jobs it is given.
  *   Nothing here keeps a pointer the caller passed in after returning.
  *
  * Return values
@@ -35,12 +38,14 @@ after_includes = """
  *
  * Panics
  *   None reaches the caller.  A panic inside the library or the crates is
- *   caught and returned as SV2_FFI_ERR_INTERNAL (NULL from a constructor);
+ *   caught and returned as SV2_FFI_ERR_INTERNAL (NULL from a constructor, with that
+ *   code in *status when it has one);
  *   the object the call was made on must then be freed, not used again.
  *
  * Threads
- *   Objects share no state, except an allocator and the channels opened
- *   from it.  Each object, an allocator and its channels counting as one,
+ *   Objects share no state, except an allocator, its prefixes and the
+ *   channels that took them.  Each object, an allocator with its prefixes
+ *   and their channels counting as one,
  *   is used by one thread at a time and may move to another thread between
  *   calls.  That holds for a Sv2FfiNoise's encode and try_decode too: an
  *   error in either ends the whole session.

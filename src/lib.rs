@@ -34,8 +34,9 @@
 //!   the frame the session decoded it from, which the session keeps until
 //!   its next decode.
 //! - The Rust allocations a caller holds are the objects of the `_new()`
-//!   functions, each released with its `_free()`: a `Sv2FfiNoise` or a
-//!   `Sv2FfiPlain` per connection, and in `channels` an allocator, a
+//!   functions and the extranonce prefix objects, each released with its `_free()`: a `Sv2FfiNoise` or a
+//!   `Sv2FfiPlain` per connection, and in `channels` an allocator, the
+//!   prefix objects it allocates or `_from_wire()` makes, a
 //!   channel object per channel, which keeps the jobs it was given, a job
 //!   factory and a vardiff state.  The crates allocate
 //!   internally while they work; nothing else outlives a call.
@@ -77,6 +78,7 @@ const _: () = {
     send::<Sv2FfiVardiff>();
     send::<channels::server::factory::Sv2FfiJobFactory>();
     send::<Sv2FfiExtranonceAllocator>();
+    send::<Sv2FfiExtranoncePrefix>();
     send::<Sv2FfiExtendedChannel>();
     send::<Sv2FfiStandardChannel>();
     send::<Sv2FfiClientExtendedChannel>();
@@ -99,7 +101,7 @@ pub const SV2_FFI_ERR_INVALID: i32 = -3;
 pub const SV2_FFI_ERR_CRYPTO: i32 = -4;
 /// The call does not fit the session's state: a handshake step out of
 /// order, a message before the handshake completed, or a session a failure
-/// ended
+/// ended.  Also an extranonce prefix object a channel has already taken
 pub const SV2_FFI_ERR_STATE: i32 = -5;
 /// A certificate's signature does not verify: it was not signed by this
 /// authority key for the static key it is presented with.  Either key can

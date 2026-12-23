@@ -665,6 +665,137 @@ static void test_transport_and_messages(void) {
 	sv2_ffi_noise_free(miner);
 }
 
+// What a server does to open a channel: allocate a prefix, open the channel
+// with it, and free the prefix object the channel has emptied.
+static struct Sv2FfiExtendedChannel *ext_new(struct Sv2FfiExtranonceAllocator *a, const Sv2FfiChannelOpen *o,
+                                             int32_t *status) {
+	struct Sv2FfiExtranoncePrefix *p =
+	    sv2_ffi_extranonce_allocator_allocate_extended(a, o ? o->rollable_extranonce_size : 0, status);
+	struct Sv2FfiExtendedChannel *ch = p ? sv2_ffi_extended_channel_new(p, o, status) : NULL;
+	sv2_ffi_extranonce_prefix_free(p);
+	return ch;
+}
+
+static struct Sv2FfiStandardChannel *std_new(struct Sv2FfiExtranonceAllocator *a, const Sv2FfiChannelOpen *o,
+                                             int32_t *status) {
+	struct Sv2FfiExtranoncePrefix *p = sv2_ffi_extranonce_allocator_allocate_standard(a, status);
+	struct Sv2FfiStandardChannel *ch = p ? sv2_ffi_standard_channel_new(p, o, status) : NULL;
+	sv2_ffi_extranonce_prefix_free(p);
+	return ch;
+}
+
+static struct Sv2FfiExtendedChannel *ext_new_jdc(struct Sv2FfiExtranonceAllocator *a, const Sv2FfiChannelOpen *o,
+                                                 bool has_pool_tag, const uint8_t *miner_tag, uint32_t miner_tag_len,
+                                                 int32_t *status) {
+	struct Sv2FfiExtranoncePrefix *p =
+	    sv2_ffi_extranonce_allocator_allocate_extended(a, o ? o->rollable_extranonce_size : 0, status);
+	struct Sv2FfiExtendedChannel *ch =
+	    p ? sv2_ffi_extended_channel_new_for_job_declaration_client(p, o, has_pool_tag, miner_tag, miner_tag_len, status)
+	      : NULL;
+	sv2_ffi_extranonce_prefix_free(p);
+	return ch;
+}
+
+static struct Sv2FfiStandardChannel *std_new_jdc(struct Sv2FfiExtranonceAllocator *a, const Sv2FfiChannelOpen *o,
+                                                 bool has_pool_tag, const uint8_t *miner_tag, uint32_t miner_tag_len,
+                                                 int32_t *status) {
+	struct Sv2FfiExtranoncePrefix *p = sv2_ffi_extranonce_allocator_allocate_standard(a, status);
+	struct Sv2FfiStandardChannel *ch =
+	    p ? sv2_ffi_standard_channel_new_for_job_declaration_client(p, o, has_pool_tag, miner_tag, miner_tag_len, status)
+	      : NULL;
+	sv2_ffi_extranonce_prefix_free(p);
+	return ch;
+}
+
+// SetExtranoncePrefix on a server channel: a new prefix from `a`, for the
+// rollable bytes the channel has.
+static int32_t ext_rotate(struct Sv2FfiExtendedChannel *ch, struct Sv2FfiExtranonceAllocator *a) {
+	int32_t status = sv2_ffi_extended_channel_rollable_extranonce_size(ch);
+	struct Sv2FfiExtranoncePrefix *p;
+	if (status < 0) return status;
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, (uint32_t)status, &status);
+	if (p) status = sv2_ffi_extended_channel_set_extranonce_prefix(ch, p);
+	sv2_ffi_extranonce_prefix_free(p);
+	return status;
+}
+
+static int32_t std_rotate(struct Sv2FfiStandardChannel *ch, struct Sv2FfiExtranonceAllocator *a) {
+	int32_t status = SV2_FFI_ERR_INVALID;
+	struct Sv2FfiExtranoncePrefix *p = ch ? sv2_ffi_extranonce_allocator_allocate_standard(a, &status) : NULL;
+	if (p) status = sv2_ffi_standard_channel_set_extranonce_prefix(ch, p);
+	sv2_ffi_extranonce_prefix_free(p);
+	return status;
+}
+
+// What a miner does: open a client channel with the prefix bytes of the
+// Success message, here `cli_pfx`.
+static Sv2FfiBytes cli_pfx;
+
+static struct Sv2FfiClientExtendedChannel *cli_ext_new(const Sv2FfiClientChannelOpen *o, int32_t *status) {
+	struct Sv2FfiExtranoncePrefix *p = sv2_ffi_extranonce_prefix_from_wire(cli_pfx.data, (uint32_t)cli_pfx.len, NULL);
+	struct Sv2FfiClientExtendedChannel *ch = sv2_ffi_client_extended_channel_new(p, o, status);
+	sv2_ffi_extranonce_prefix_free(p);
+	return ch;
+}
+
+static struct Sv2FfiClientStandardChannel *cli_std_new(const Sv2FfiClientChannelOpen *o, int32_t *status) {
+	struct Sv2FfiExtranoncePrefix *p = sv2_ffi_extranonce_prefix_from_wire(cli_pfx.data, (uint32_t)cli_pfx.len, NULL);
+	struct Sv2FfiClientStandardChannel *ch = sv2_ffi_client_standard_channel_new(p, o, status);
+	sv2_ffi_extranonce_prefix_free(p);
+	return ch;
+}
+
+// SetExtranoncePrefix on a client channel, with the bytes of the message
+static int32_t cli_ext_set(struct Sv2FfiClientExtendedChannel *ch, const uint8_t *prefix, uint32_t len) {
+	struct Sv2FfiExtranoncePrefix *p = sv2_ffi_extranonce_prefix_from_wire(prefix, len, NULL);
+	int32_t status = sv2_ffi_client_extended_channel_set_extranonce_prefix(ch, p);
+	sv2_ffi_extranonce_prefix_free(p);
+	return status;
+}
+
+static int32_t cli_std_set(struct Sv2FfiClientStandardChannel *ch, const uint8_t *prefix, uint32_t len) {
+	struct Sv2FfiExtranoncePrefix *p = sv2_ffi_extranonce_prefix_from_wire(prefix, len, NULL);
+	int32_t status = sv2_ffi_client_standard_channel_set_extranonce_prefix(ch, p);
+	sv2_ffi_extranonce_prefix_free(p);
+	return status;
+}
+
+// A proxy's client channel: its prefix comes from the allocator the proxy
+// keeps under the prefix its upstream gave.
+static struct Sv2FfiClientExtendedChannel *cli_ext_sub(struct Sv2FfiExtranonceAllocator *a,
+                                                       const Sv2FfiClientChannelOpen *o, int32_t *status) {
+	struct Sv2FfiExtranoncePrefix *p = sv2_ffi_extranonce_allocator_allocate_extended(a, o ? o->extranonce_size : 0, status);
+	struct Sv2FfiClientExtendedChannel *ch = p ? sv2_ffi_client_extended_channel_new(p, o, status) : NULL;
+	sv2_ffi_extranonce_prefix_free(p);
+	return ch;
+}
+
+static struct Sv2FfiClientStandardChannel *cli_std_sub(struct Sv2FfiExtranonceAllocator *a,
+                                                       const Sv2FfiClientChannelOpen *o, int32_t *status) {
+	struct Sv2FfiExtranoncePrefix *p = sv2_ffi_extranonce_allocator_allocate_standard(a, status);
+	struct Sv2FfiClientStandardChannel *ch = p ? sv2_ffi_client_standard_channel_new(p, o, status) : NULL;
+	sv2_ffi_extranonce_prefix_free(p);
+	return ch;
+}
+
+static int32_t cli_ext_rotate(struct Sv2FfiClientExtendedChannel *ch, struct Sv2FfiExtranonceAllocator *a) {
+	int32_t status = sv2_ffi_client_extended_channel_rollable_extranonce_size(ch);
+	struct Sv2FfiExtranoncePrefix *p;
+	if (status < 0) return status;
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, (uint32_t)status, &status);
+	if (p) status = sv2_ffi_client_extended_channel_set_extranonce_prefix(ch, p);
+	sv2_ffi_extranonce_prefix_free(p);
+	return status;
+}
+
+static int32_t cli_std_rotate(struct Sv2FfiClientStandardChannel *ch, struct Sv2FfiExtranonceAllocator *a) {
+	int32_t status = SV2_FFI_ERR_INVALID;
+	struct Sv2FfiExtranoncePrefix *p = ch ? sv2_ffi_extranonce_allocator_allocate_standard(a, &status) : NULL;
+	if (p) status = sv2_ffi_client_standard_channel_set_extranonce_prefix(ch, p);
+	sv2_ffi_extranonce_prefix_free(p);
+	return status;
+}
+
 // A coinbase around a 12 byte extranonce slot in its scriptSig, split at
 // the slot (the same one as the crate's own channel tests).
 static const uint8_t cb_prefix[] = {
@@ -696,27 +827,27 @@ static void test_channels(void) {
 	bool changed = false;
 
 	memset(easy, 0xff, sizeof(easy));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
 	CHECK_EQ(sv2_ffi_extranonce_allocator_rollable_size(a), 8);
-	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 0, 0, seed) == NULL);
+	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 0, 0, seed, NULL) == NULL);
 
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = easy;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 1;
 	o.expected_shares_per_minute = 8.0f;
 	o.max_past_jobs = 4;
 	// a share rate that gives no target is refused at open
 	o.expected_shares_per_minute = 0.0f;
-	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK(ext_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
 	o.expected_shares_per_minute = 8.0f;
-	ch = sv2_ffi_extended_channel_new(a, &o, &status);
+	ch = ext_new(a, &o, &status);
 	CHECK(ch != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
 	if (!ch) {
@@ -876,6 +1007,329 @@ static void test_channels(void) {
 	sv2_ffi_extranonce_allocator_free(NULL);
 }
 
+// A prefix as an object: allocated or from the wire, read, changed, and
+// taken by a channel exactly once.
+static void test_extranonce_prefix(void) {
+	static const uint8_t local[] = {0xaa, 0xbb}, wire[] = {1, 2, 3, 4}, up[] = {9, 8};
+	uint8_t max_target[32], zero_target[32] = {0}, buf[40], long_bytes[33] = {0};
+	struct Sv2FfiExtranonceAllocator *a = sv2_ffi_extranonce_allocator_new(local, 2, 12, 64, 0, seed, NULL);
+	struct Sv2FfiExtranoncePrefix *p, *w, *q;
+	struct Sv2FfiExtendedChannel *ext;
+	struct Sv2FfiStandardChannel *std;
+	struct Sv2FfiClientStandardChannel *cli;
+	Sv2FfiChannelOpen o;
+	Sv2FfiClientChannelOpen co;
+	int32_t status = 99, full;
+	uint32_t n = 0, held, reserved;
+
+	CHECK(a != NULL);
+	if (!a) return;
+	memset(max_target, 0xff, sizeof(max_target));
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 1;
+	o.user_identity = bytes("worker", 6);
+	o.nominal_hash_rate = 1.0e6f;
+	o.max_target = max_target;
+	o.rollable_extranonce_size = 8;
+	o.share_batch_size = 1;
+	o.expected_shares_per_minute = 8.0f;
+	memset(&co, 0, sizeof(co));
+	co.channel_id = 2;
+	co.user_identity = bytes("worker", 6);
+	co.nominal_hash_rate = 1.0e6f;
+	co.target = max_target;
+	full = sv2_ffi_extranonce_allocator_full_prefix_len(a);
+
+	// what the allocator refuses allocates nothing
+	CHECK(sv2_ffi_extranonce_allocator_allocate_extended(a, 10, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK(sv2_ffi_extranonce_allocator_allocate_extended(NULL, 8, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_extranonce_allocator_allocate_standard(NULL, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_allocated_count(a, &n), SV2_FFI_OK);
+	CHECK_EQ(n, 0);
+
+	// an allocated prefix holds its index before any channel has it
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+	CHECK(p != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	if (!p) return;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_allocated_count(a, &n), SV2_FFI_OK);
+	CHECK_EQ(n, 1);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), full);
+	CHECK(memcmp(buf, local, 2) == 0);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, 1), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(NULL, buf, sizeof(buf)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_upstream_prefix_len(p), 0);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_upstream_prefix_len(NULL), SV2_FFI_ERR_INVALID);
+	// the crate has these two for the wider kind alone
+	CHECK_EQ(sv2_ffi_extranonce_prefix_set_upstream_prefix(p, up, sizeof(up)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_holds_allocator_slot(p), SV2_FFI_ERR_INVALID);
+
+	// a prefix from the wire: upstream bytes alone, with no index anywhere
+	CHECK(sv2_ffi_extranonce_prefix_from_wire(long_bytes, sizeof(long_bytes), &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	// more than a prefix holds is refused unread
+	CHECK(sv2_ffi_extranonce_prefix_from_wire(NULL, 0xffffffff, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK(sv2_ffi_extranonce_prefix_from_wire(NULL, 4, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	// the two ends of what one holds: no byte, which is not an emptied
+	// object, and 32
+	w = sv2_ffi_extranonce_prefix_from_wire(NULL, 0, &status);
+	CHECK(w != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(w, buf, sizeof(buf)), 0);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_upstream_prefix_len(w), 0);
+	sv2_ffi_extranonce_prefix_free(w);
+	w = sv2_ffi_extranonce_prefix_from_wire(long_bytes, 32, NULL);
+	CHECK(w != NULL);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(w, buf, sizeof(buf)), 32);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(w, NULL, 32), SV2_FFI_ERR_INVALID);
+	sv2_ffi_extranonce_prefix_free(w);
+	w = sv2_ffi_extranonce_prefix_from_wire(wire, sizeof(wire), &status);
+	CHECK(w != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	if (!w) return;
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(w, buf, sizeof(buf)), 4);
+	CHECK(memcmp(buf, wire, 4) == 0);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_upstream_prefix_len(w), 4);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_holds_allocator_slot(w), 0);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_holds_allocator_slot(NULL), SV2_FFI_ERR_INVALID);
+	// already of the wider kind
+	CHECK_EQ(sv2_ffi_extranonce_prefix_from_allocated(w), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(w, buf, sizeof(buf)), 4);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_from_allocated(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_set_upstream_prefix(w, long_bytes, sizeof(long_bytes)),
+	         SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_set_upstream_prefix(w, NULL, 2), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_set_upstream_prefix(NULL, up, sizeof(up)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(w, buf, sizeof(buf)), 4);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_set_upstream_prefix(w, up, sizeof(up)), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(w, buf, sizeof(buf)), 2);
+	CHECK(memcmp(buf, up, 2) == 0);
+
+	// a server channel refuses a prefix no allocator made, and leaves it
+	CHECK(sv2_ffi_extended_channel_new(w, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_standard_channel_new(w, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_extended_channel_new(NULL, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(w, buf, sizeof(buf)), 2);
+
+	// a channel takes its prefix once: the object is empty from then on
+	ext = sv2_ffi_extended_channel_new(p, &o, &status);
+	CHECK(ext != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	if (!ext) return;
+	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ext, buf, sizeof(buf)), full);
+	CHECK_EQ(sv2_ffi_extended_channel_rollable_extranonce_size(ext), 8);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_upstream_prefix_len(p), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_from_allocated(p), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_set_upstream_prefix(p, up, sizeof(up)), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_holds_allocator_slot(p), SV2_FFI_ERR_STATE);
+	CHECK(sv2_ffi_extended_channel_new(p, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, p), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, w), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, NULL), SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_client_standard_channel_new(p, &co, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_STATE);
+	sv2_ffi_extranonce_prefix_free(p);
+
+	// a refused open has taken the prefix all the same
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+	CHECK(p != NULL);
+	CHECK(sv2_ffi_extended_channel_new(p, NULL, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), SV2_FFI_ERR_STATE);
+	sv2_ffi_extranonce_prefix_free(p);
+	// a bad miner tag is found after the prefix was taken
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+	CHECK(sv2_ffi_extended_channel_new_for_job_declaration_client(p, &o, false, (const uint8_t *)"\xff", 1, &status) ==
+	      NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), SV2_FFI_ERR_STATE);
+	sv2_ffi_extranonce_prefix_free(p);
+	p = sv2_ffi_extranonce_allocator_allocate_standard(a, &status);
+	CHECK(sv2_ffi_standard_channel_new_for_job_declaration_client(p, &o, false, NULL, 3, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), SV2_FFI_ERR_STATE);
+	// and so is a NULL channel
+	sv2_ffi_extranonce_prefix_free(p);
+	p = sv2_ffi_extranonce_allocator_allocate_standard(a, &status);
+	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(NULL, p), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), SV2_FFI_ERR_STATE);
+	sv2_ffi_extranonce_prefix_free(p);
+	// the crate opens a channel whose prefix and rollable bytes pass 32
+	// together: keeping within it is the caller's
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+	o.rollable_extranonce_size = 30;
+	{
+		struct Sv2FfiExtendedChannel *wide = sv2_ffi_extended_channel_new(p, &o, &status);
+		CHECK(wide != NULL);
+		CHECK_EQ(sv2_ffi_extended_channel_full_extranonce_size(wide), full + 30);
+		sv2_ffi_extended_channel_free(wide);
+	}
+	sv2_ffi_extranonce_prefix_free(p);
+	// rollable bytes the scriptSig has no room for
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+	o.rollable_extranonce_size = 200;
+	CHECK(sv2_ffi_extended_channel_new(p, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	o.rollable_extranonce_size = 8;
+	sv2_ffi_extranonce_prefix_free(p);
+
+	// an allocated prefix turned into the wider kind: it keeps its index,
+	// can be changed, and goes to a client channel alone
+	q = sv2_ffi_extranonce_allocator_allocate_standard(a, &status);
+	CHECK(q != NULL);
+	if (!q) return;
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(q, buf, sizeof(buf)), 12);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_from_allocated(q), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_holds_allocator_slot(q), 1);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_set_upstream_prefix(q, up, 1), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(q, buf, sizeof(buf)), 13);
+	CHECK_EQ(buf[0], 9);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_upstream_prefix_len(q), 1);
+	CHECK(sv2_ffi_standard_channel_new(q, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	cli = sv2_ffi_client_standard_channel_new(q, &co, &status);
+	CHECK(cli != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_extranonce_prefix(cli, buf, sizeof(buf)), 13);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix(cli, q), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix(cli, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix(cli, w), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_extranonce_prefix(cli, buf, sizeof(buf)), 2);
+	sv2_ffi_extranonce_prefix_free(q);
+	sv2_ffi_extranonce_prefix_free(w);
+
+	// a standard channel and its rotation
+	p = sv2_ffi_extranonce_allocator_allocate_standard(a, &status);
+	std = sv2_ffi_standard_channel_new(p, &o, &status);
+	CHECK(std != NULL);
+	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(std, p), SV2_FFI_ERR_STATE);
+	sv2_ffi_extranonce_prefix_free(p);
+	p = sv2_ffi_extranonce_allocator_allocate_standard(a, &status);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), 12);
+	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(std, p), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_extranonce_prefix(std, buf + 20, 20), 12);
+	CHECK(memcmp(buf, buf + 20, 12) == 0);
+	sv2_ffi_extranonce_prefix_free(p);
+
+	// what a channel refuses for itself has taken the prefix, and its
+	// index is reserved from then on
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &n), SV2_FFI_OK);
+	reserved = n;
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+	o.max_target = zero_target;
+	CHECK(sv2_ffi_extended_channel_new(p, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_MAX_TARGET);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), SV2_FFI_ERR_STATE);
+	sv2_ffi_extranonce_prefix_free(p);
+	p = sv2_ffi_extranonce_allocator_allocate_standard(a, &status);
+	CHECK(sv2_ffi_standard_channel_new(p, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_MAX_TARGET);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(p, buf, sizeof(buf)), SV2_FFI_ERR_STATE);
+	sv2_ffi_extranonce_prefix_free(p);
+	o.max_target = max_target;
+	o.nominal_hash_rate = -1.0f;
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+	CHECK(sv2_ffi_extended_channel_new(p, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	sv2_ffi_extranonce_prefix_free(p);
+	p = sv2_ffi_extranonce_allocator_allocate_standard(a, &status);
+	CHECK(sv2_ffi_standard_channel_new(p, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	sv2_ffi_extranonce_prefix_free(p);
+	o.nominal_hash_rate = 1.0e6f;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &n), SV2_FFI_OK);
+	CHECK_EQ(n, reserved + 4);
+
+	// a new prefix the extended channel refuses for its length: the
+	// channel keeps the one it has, and the new one is taken and reserved
+	{
+		static const uint8_t big_local[20] = {0};
+		struct Sv2FfiExtranonceAllocator *big = sv2_ffi_extranonce_allocator_new(big_local, 20, 32, 16, 0, seed, &status);
+		uint8_t before[32], after[32];
+		uint32_t big_reserved = 99;
+		CHECK(big != NULL);
+		// 21 bytes of prefix and the channel's 30 rollable ones pass 32
+		o.rollable_extranonce_size = 30;
+		p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+		q = sv2_ffi_extranonce_allocator_allocate_extended(big, 8, &status);
+		CHECK(p != NULL && q != NULL);
+		{
+			struct Sv2FfiExtendedChannel *wide = sv2_ffi_extended_channel_new(p, &o, &status);
+			CHECK(wide != NULL);
+			CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(wide, before, 32), full);
+			CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(wide, q), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+			CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(wide, after, 32), full);
+			CHECK(memcmp(before, after, (size_t)full) == 0);
+			CHECK_EQ(sv2_ffi_extranonce_prefix_bytes(q, buf, sizeof(buf)), SV2_FFI_ERR_STATE);
+			CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(big, &big_reserved), SV2_FFI_OK);
+			CHECK_EQ(big_reserved, 1);
+			sv2_ffi_extended_channel_free(wide);
+		}
+		o.rollable_extranonce_size = 8;
+		sv2_ffi_extranonce_prefix_free(p);
+		sv2_ffi_extranonce_prefix_free(q);
+		sv2_ffi_extranonce_allocator_free(big);
+	}
+
+	// a prefix nobody took, freed while its allocator lives: held, then
+	// reserved
+	CHECK_EQ(sv2_ffi_extranonce_allocator_allocated_count(a, &n), SV2_FFI_OK);
+	held = n;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &n), SV2_FFI_OK);
+	reserved = n;
+	p = sv2_ffi_extranonce_allocator_allocate_standard(a, &status);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_allocated_count(a, &n), SV2_FFI_OK);
+	CHECK_EQ(n, held + 1);
+	sv2_ffi_extranonce_prefix_free(p);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_allocated_count(a, &n), SV2_FFI_OK);
+	CHECK_EQ(n, held);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &n), SV2_FFI_OK);
+	CHECK_EQ(n, reserved + 1);
+
+	// what the allocator constructors refuse, each with its status
+	CHECK(sv2_ffi_extranonce_allocator_new(local, 2, 33, 64, 0, seed, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK(sv2_ffi_extranonce_allocator_new(local, 2, 2, 64, 0, seed, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK(sv2_ffi_extranonce_allocator_new(NULL, 0xffffffff, 12, 64, 0, seed, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK(sv2_ffi_extranonce_allocator_new(local, 2, 12, 0, 0, seed, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
+	CHECK(sv2_ffi_extranonce_allocator_new(local, 2, 12, 64, 0, NULL, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(up, 2, local, 2, 4, 64, 0, seed, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(NULL, 33, local, 2, 12, 64, 0, seed, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(up, 2, local, 2, 12, 0, 0, seed, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
+
+	// a prefix nobody took, freed after its allocator: its index is gone
+	// with the allocator
+	p = sv2_ffi_extranonce_allocator_allocate_extended(a, 8, &status);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_from_allocated(p), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_holds_allocator_slot(p), 1);
+	sv2_ffi_client_standard_channel_free(cli);
+	sv2_ffi_standard_channel_free(std);
+	sv2_ffi_extranonce_allocator_free(a);
+	CHECK_EQ(sv2_ffi_extranonce_prefix_holds_allocator_slot(p), 0);
+	// and a channel that outlives its allocator still has its prefix
+	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ext, buf, sizeof(buf)), full);
+	sv2_ffi_extended_channel_free(ext);
+	sv2_ffi_extranonce_prefix_free(p);
+	sv2_ffi_extranonce_prefix_free(NULL);
+}
+
 // The prefix of a freed channel is not handed out again while a share
 // could still be accepted on a prev_hash the channel worked on.
 static void test_freed_prefix_stays_reserved(void) {
@@ -896,12 +1350,12 @@ static void test_freed_prefix_stays_reserved(void) {
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = easy;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 1;
 	o.expected_shares_per_minute = 8.0f;
 
 	// room for one channel, and two random bytes in each prefix
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 13, 1, 2, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 13, 1, 2, seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
 	CHECK_EQ(sv2_ffi_extranonce_allocator_rollable_size(a), 8);
@@ -909,7 +1363,7 @@ static void test_freed_prefix_stays_reserved(void) {
 	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(NULL, tip), SV2_FFI_ERR_INVALID);
 
-	ch = sv2_ffi_extended_channel_new(a, &o, &status);
+	ch = ext_new(a, &o, &status);
 	CHECK(ch != NULL);
 	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ch, first, sizeof(first)), 5);
 	CHECK_EQ(sv2_ffi_extranonce_allocator_random_len(a), 2);
@@ -925,7 +1379,7 @@ static void test_freed_prefix_stays_reserved(void) {
 	// under the same tip, and under the SV2_FFI_PAST_PREV_HASHES that
 	// follow it
 	for (i = 0; i < SV2_FFI_PAST_PREV_HASHES + 1; i++) {
-		CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+		CHECK(ext_new(a, &o, &status) == NULL);
 		CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
 		tip[0]++;
 		CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
@@ -933,7 +1387,7 @@ static void test_freed_prefix_stays_reserved(void) {
 	// the first tip is forgotten: the index is free again
 	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &reserved), SV2_FFI_OK);
 	CHECK_EQ(reserved, 0);
-	ch = sv2_ffi_extended_channel_new(a, &o, &status);
+	ch = ext_new(a, &o, &status);
 	CHECK(ch != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ch, second, sizeof(second)), 5);
@@ -942,25 +1396,25 @@ static void test_freed_prefix_stays_reserved(void) {
 
 	// the random bytes have to fit too, and there is no allocator without
 	// a seed
-	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 11, seed) == NULL);
-	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, NULL) == NULL);
+	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 11, seed, NULL) == NULL);
+	CHECK(sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, NULL, NULL) == NULL);
 	sv2_ffi_extranonce_allocator_free(a);
 
 	// a standard channel's prefix is reserved the same way
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
 	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
-	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	std = std_new(a, &o, &status);
 	CHECK(std != NULL);
 	sv2_ffi_standard_channel_free(std);
 	for (i = 0; i < SV2_FFI_PAST_PREV_HASHES + 1; i++) {
-		CHECK(sv2_ffi_standard_channel_new(a, &o, &status) == NULL);
+		CHECK(std_new(a, &o, &status) == NULL);
 		CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
 		tip[0]++;
 		CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
 	}
-	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	std = std_new(a, &o, &status);
 	CHECK(std != NULL);
 	sv2_ffi_standard_channel_free(std);
 	sv2_ffi_extranonce_allocator_free(a);
@@ -968,10 +1422,10 @@ static void test_freed_prefix_stays_reserved(void) {
 	// the prefixes are the seed's: the same one gives the same prefixes,
 	// another one gives others
 	for (i = 0; i < 3; i++) {
-		a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 16, 1024, 4, i < 2 ? seed : other_seed);
+		a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 16, 1024, 4, i < 2 ? seed : other_seed, NULL);
 		CHECK(a != NULL);
 		if (!a) return;
-		ch = sv2_ffi_extended_channel_new(a, &o, &status);
+		ch = ext_new(a, &o, &status);
 		CHECK(ch != NULL);
 		CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ch, i == 0 ? first : second, 32), 8);
 		sv2_ffi_extended_channel_free(ch);
@@ -981,20 +1435,20 @@ static void test_freed_prefix_stays_reserved(void) {
 
 	// a request the channel refuses has used a prefix, which is reserved
 	// like a freed channel's; one the allocator refuses has used none
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 2, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 2, 0, seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
-	o.min_extranonce_size = 32;
-	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	o.rollable_extranonce_size = 32;
+	CHECK(ext_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.expected_shares_per_minute = 0.0f;
-	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK(ext_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
-	CHECK(sv2_ffi_standard_channel_new(a, &o, &status) == NULL);
+	CHECK(std_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
 	o.expected_shares_per_minute = 8.0f;
-	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK(ext_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
 	CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(a, &reserved), SV2_FFI_OK);
 	CHECK_EQ(reserved, 2);
@@ -1026,17 +1480,17 @@ static void test_tip_memory(void) {
 	int visit, i;
 
 	memset(easy, 0xff, sizeof(easy));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = easy;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 1;
 	o.expected_shares_per_minute = 8.0f;
-	ext = sv2_ffi_extended_channel_new(a, &o, &status);
-	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	ext = ext_new(a, &o, &status);
+	std = std_new(a, &o, &status);
 	CHECK(a != NULL && ext != NULL && std != NULL);
 	if (!a || !ext || !std) return;
 	CHECK_EQ(sv2_ffi_extended_channel_set_target(ext, easy), SV2_FFI_OK);
@@ -1047,9 +1501,9 @@ static void test_tip_memory(void) {
 	co.user_identity = bytes("worker", 6);
 	co.nominal_hash_rate = 1.0e6f;
 	co.target = easy;
-	co.extranonce_prefix = bytes(pfx, (size_t)pfx_len);
+	cli_pfx = bytes(pfx, (size_t)pfx_len);
 	co.extranonce_size = 8;
-	cli = sv2_ffi_client_extended_channel_new(&co, &status);
+	cli = cli_ext_new(&co, &status);
 	CHECK(cli != NULL);
 	if (!cli) return;
 
@@ -1159,16 +1613,16 @@ static void test_seen_shares_bounds(void) {
 	int t;
 
 	memset(easy, 0xff, sizeof(easy));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = easy;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 1;
 	o.expected_shares_per_minute = 1.0f;
-	srv = sv2_ffi_extended_channel_new(a, &o, &status);
+	srv = ext_new(a, &o, &status);
 	CHECK(a != NULL && srv != NULL);
 	if (!a || !srv) return;
 	CHECK_EQ(sv2_ffi_extended_channel_set_target(srv, easy), SV2_FFI_OK);
@@ -1178,9 +1632,9 @@ static void test_seen_shares_bounds(void) {
 	co.user_identity = bytes("worker", 6);
 	co.nominal_hash_rate = 1.0e6f;
 	co.target = easy;
-	co.extranonce_prefix = bytes(pfx, (size_t)pfx_len);
+	cli_pfx = bytes(pfx, (size_t)pfx_len);
 	co.extranonce_size = 8;
-	cli = sv2_ffi_client_extended_channel_new(&co, &status);
+	cli = cli_ext_new(&co, &status);
 	CHECK(cli != NULL);
 	if (!cli) return;
 
@@ -1283,19 +1737,19 @@ static void test_template_jobs(void) {
 	float f = 0;
 
 	memset(easy, 0xff, sizeof(easy));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = easy;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 1;
 	o.expected_shares_per_minute = 8.0f;
 	o.pool_tag = bytes("pool", 4);
-	ext = sv2_ffi_extended_channel_new(a, &o, &status);
+	ext = ext_new(a, &o, &status);
 	o.channel_id = 9;
-	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	std = std_new(a, &o, &status);
 	grp = sv2_ffi_group_channel_new(100, 12, true, (const uint8_t *)"pool", 4, &status);
 	CHECK(a != NULL && ext != NULL && std != NULL && grp != NULL);
 	if (!a || !ext || !std || !grp) return;
@@ -1304,7 +1758,7 @@ static void test_template_jobs(void) {
 	CHECK_EQ(sv2_ffi_standard_channel_set_target(std, easy), SV2_FFI_OK);
 	// a tag that is not UTF-8, and one too long for the scriptSig
 	o.pool_tag = bytes("\xff\xfe", 2);
-	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK(ext_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
 	CHECK(sv2_ffi_group_channel_new(1, 12, true, (const uint8_t *)"\xff", 1, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
@@ -1630,13 +2084,13 @@ static void test_template_jobs(void) {
 
 	// a new prefix from the allocator, and the upstream part of a prefix
 	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ext, pfx_before, sizeof(pfx_before)), 4);
-	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, a), SV2_FFI_OK);
+	CHECK_EQ(ext_rotate(ext, a), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_extended_channel_extranonce_prefix(ext, pfx_after, sizeof(pfx_after)), 4);
 	CHECK(memcmp(pfx_before, pfx_after, 4) != 0);
-	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, NULL), SV2_FFI_ERR_INVALID);
-	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(NULL, a), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(ext_rotate(ext, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(ext_rotate(NULL, a), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_standard_channel_extranonce_prefix(std, pfx_before, sizeof(pfx_before)), 12);
-	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(std, a), SV2_FFI_OK);
+	CHECK_EQ(std_rotate(std, a), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_standard_channel_extranonce_prefix(std, pfx_after, sizeof(pfx_after)), 12);
 	CHECK(memcmp(pfx_before, pfx_after, 12) != 0);
 	CHECK_EQ(sv2_ffi_extended_channel_set_upstream_extranonce_prefix(ext, NULL, 0), SV2_FFI_OK);
@@ -1647,18 +2101,18 @@ static void test_template_jobs(void) {
 
 	// the same channels as a Job Declaration Client opens them
 	o.channel_id = 20;
-	jdc_ext = sv2_ffi_extended_channel_new_for_job_declaration_client(a, &o, true, (const uint8_t *)"miner", 5, &status);
+	jdc_ext = ext_new_jdc(a, &o, true, (const uint8_t *)"miner", 5, &status);
 	CHECK(jdc_ext != NULL);
 	o.channel_id = 21;
-	jdc_std = sv2_ffi_standard_channel_new_for_job_declaration_client(a, &o, false, (const uint8_t *)"miner", 5, &status);
+	jdc_std = std_new_jdc(a, &o, false, (const uint8_t *)"miner", 5, &status);
 	CHECK(jdc_std != NULL);
 	jdc_grp = sv2_ffi_group_channel_new_for_job_declaration_client(101, 12, true, true, (const uint8_t *)"pool", 4,
 	                                                              (const uint8_t *)"miner", 5, &status);
 	CHECK(jdc_grp != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
-	CHECK(sv2_ffi_extended_channel_new_for_job_declaration_client(a, &o, true, (const uint8_t *)"\xff", 1, &status) == NULL);
+	CHECK(ext_new_jdc(a, &o, true, (const uint8_t *)"\xff", 1, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
-	CHECK(sv2_ffi_extended_channel_new_for_job_declaration_client(a, NULL, true, NULL, 0, &status) == NULL);
+	CHECK(ext_new_jdc(a, NULL, true, NULL, 0, &status) == NULL);
 	CHECK(sv2_ffi_group_channel_new_for_job_declaration_client(1, 12, true, true, NULL, 4, NULL, 0, &status) == NULL);
 
 	sv2_ffi_group_channel_free(jdc_grp);
@@ -1703,10 +2157,10 @@ static void test_client_job_views(void) {
 	o.user_identity = bytes("miner", 5);
 	o.nominal_hash_rate = 1.0e6f;
 	o.target = easy;
-	o.extranonce_prefix = bytes(prefix, sizeof(prefix));
+	cli_pfx = bytes(prefix, sizeof(prefix));
 	o.extranonce_size = 8;
-	ext = sv2_ffi_client_extended_channel_new(&o, &status);
-	std = sv2_ffi_client_standard_channel_new(&o, &status);
+	ext = cli_ext_new(&o, &status);
+	std = cli_std_new(&o, &status);
 	grp = sv2_ffi_client_group_channel_new(1);
 	CHECK(ext != NULL && std != NULL && grp != NULL);
 	if (!ext || !std || !grp) return;
@@ -1999,7 +2453,7 @@ static void test_utilities(void) {
 
 	// an allocator under an upstream prefix, and what an allocator is made of
 	a = sv2_ffi_extranonce_allocator_new_from_upstream_prefix(upstream, sizeof(upstream), local, sizeof(local), 16, 1024, 1,
-	                                                          seed);
+	                                                          seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
 	CHECK_EQ(sv2_ffi_extranonce_allocator_upstream_prefix_len(a), 3);
@@ -2034,21 +2488,21 @@ static void test_utilities(void) {
 	CHECK_EQ(sv2_ffi_extranonce_allocator_local_prefix(NULL, out, sizeof(out)), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extranonce_allocator_max_channels(a, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extranonce_allocator_allocated_count(NULL, &n), SV2_FFI_ERR_INVALID);
-	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(upstream, 3, local, 2, 16, 1024, 1, NULL) == NULL);
-	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(NULL, 3, local, 2, 16, 1024, 1, seed) == NULL);
+	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(upstream, 3, local, 2, 16, 1024, 1, NULL, NULL) == NULL);
+	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(NULL, 3, local, 2, 16, 1024, 1, seed, NULL) == NULL);
 	sv2_ffi_extranonce_allocator_free(a);
 
 	// what a channel's share accounting can be asked
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = easy;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 1;
 	o.expected_shares_per_minute = 8.0f;
-	ch = sv2_ffi_extended_channel_new(a, &o, &status);
+	ch = ext_new(a, &o, &status);
 	CHECK(a != NULL && ch != NULL);
 	if (!a || !ch) return;
 	CHECK_EQ(sv2_ffi_extranonce_allocator_allocated_count(a, &n), SV2_FFI_OK);
@@ -2261,18 +2715,18 @@ static void test_partial_share_batch(void) {
 	bool changed;
 
 	memset(easy, 0xff, sizeof(easy));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = easy;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 0;
 	o.expected_shares_per_minute = 8.0f;
-	ext = sv2_ffi_extended_channel_new(a, &o, &status);
+	ext = ext_new(a, &o, &status);
 	o.channel_id = 9;
-	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	std = std_new(a, &o, &status);
 	CHECK(a != NULL && ext != NULL && std != NULL);
 	if (!a || !ext || !std) return;
 	// `changed` is written, whatever it held
@@ -2349,7 +2803,7 @@ static void test_standard_channel(void) {
 	int32_t status = 99, r = 0, prefix_len, valid = 0, blocks = 0;
 
 	memset(easy, 0xff, sizeof(easy));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 16, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 16, 0, seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
 
@@ -2361,10 +2815,10 @@ static void test_standard_channel(void) {
 	o.expected_shares_per_minute = 8.0f;
 	// the user identity comes from the miner, UTF-8 or not
 	o.user_identity = bytes("\xff\xfe", 2);
-	CHECK(sv2_ffi_standard_channel_new(a, &o, &status) == NULL);
+	CHECK(std_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
 	o.user_identity = bytes("worker.std", 10);
-	ch = sv2_ffi_standard_channel_new(a, &o, &status);
+	ch = std_new(a, &o, &status);
 	CHECK(ch != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
 	if (!ch) {
@@ -2494,7 +2948,7 @@ static void test_client_extended_channel(void) {
 	harder[31] = 0x0f;
 	memset(path, 0x3c, sizeof(path));
 
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
 
@@ -2503,10 +2957,10 @@ static void test_client_extended_channel(void) {
 	so.user_identity = bytes("miner.ext", 9);
 	so.nominal_hash_rate = 6.0e12f;
 	so.max_target = easy;
-	so.min_extranonce_size = 8;
+	so.rollable_extranonce_size = 8;
 	so.share_batch_size = 1;
 	so.expected_shares_per_minute = 6.0f;
-	srv = sv2_ffi_extended_channel_new(a, &so, &status);
+	srv = ext_new(a, &so, &status);
 	CHECK(srv != NULL);
 	if (!srv) {
 		sv2_ffi_extranonce_allocator_free(a);
@@ -2522,23 +2976,23 @@ static void test_client_extended_channel(void) {
 	co.user_identity = bytes("miner.ext", 9);
 	co.nominal_hash_rate = 6.0e12f;
 	co.target = zero;
-	co.extranonce_prefix = bytes(srv_pfx, (size_t)pfx_len);
+	cli_pfx = bytes(srv_pfx, (size_t)pfx_len);
 	co.extranonce_size = 8;
-	CHECK(sv2_ffi_client_extended_channel_new(NULL, &status) == NULL);
+	CHECK(cli_ext_new(NULL, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
-	CHECK(sv2_ffi_client_extended_channel_new(&co, &status) == NULL);
+	CHECK(cli_ext_new(&co, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_TARGET);
 	co.target = easy;
 	co.user_identity = bytes("\xff\xfe", 2);
-	CHECK(sv2_ffi_client_extended_channel_new(&co, &status) == NULL);
+	CHECK(cli_ext_new(&co, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
 	co.user_identity = bytes("miner.ext", 9);
 	co.extranonce_size = 30;
-	CHECK(sv2_ffi_client_extended_channel_new(&co, &status) == NULL);
+	CHECK(cli_ext_new(&co, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
 	co.extranonce_size = 8;
 
-	cli = sv2_ffi_client_extended_channel_new(&co, &status);
+	cli = cli_ext_new(&co, &status);
 	CHECK(cli != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
 	if (!cli) {
@@ -2584,10 +3038,10 @@ static void test_client_extended_channel(void) {
 	         SV2_FFI_ERR_CH_JOB_ID);
 	CHECK_EQ(needed, 0);
 
-	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix(cli, rotated, sizeof(rotated)), SV2_FFI_OK);
-	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix(cli, long_extranonce, 30),
+	CHECK_EQ(cli_ext_set(cli, rotated, sizeof(rotated)), SV2_FFI_OK);
+	CHECK_EQ(cli_ext_set(cli, long_extranonce, 30),
 	         SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
-	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix(cli, NULL, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(cli_ext_set(cli, NULL, 4), SV2_FFI_ERR_INVALID);
 
 	// SetNewPrevHash miss leaves future queue intact; matching job_id activates
 	memset(&snp, 0, sizeof(snp));
@@ -2727,7 +3181,7 @@ static void test_client_standard_channel(void) {
 	memset(easy, 0xff, sizeof(easy));
 	memset(harder, 0xff, sizeof(harder));
 	harder[31] = 0x0f;
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 16, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 16, 0, seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
 
@@ -2738,7 +3192,7 @@ static void test_client_standard_channel(void) {
 	so.max_target = easy;
 	so.share_batch_size = 1;
 	so.expected_shares_per_minute = 6.0f;
-	srv = sv2_ffi_standard_channel_new(a, &so, &status);
+	srv = std_new(a, &so, &status);
 	CHECK(srv != NULL);
 	if (!srv) {
 		sv2_ffi_extranonce_allocator_free(a);
@@ -2754,22 +3208,23 @@ static void test_client_standard_channel(void) {
 	co.user_identity = bytes("miner.std", 9);
 	co.nominal_hash_rate = 1.0e9f;
 	co.target = zero;
-	co.extranonce_prefix = bytes(srv_pfx, (size_t)pfx_len);
-	CHECK(sv2_ffi_client_standard_channel_new(NULL, &status) == NULL);
+	cli_pfx = bytes(srv_pfx, (size_t)pfx_len);
+	CHECK(cli_std_new(NULL, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
-	CHECK(sv2_ffi_client_standard_channel_new(&co, &status) == NULL);
+	CHECK(cli_std_new(&co, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_TARGET);
 	co.target = easy;
 	co.user_identity = bytes("\xff\xfe", 2);
-	CHECK(sv2_ffi_client_standard_channel_new(&co, &status) == NULL);
+	CHECK(cli_std_new(&co, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
 	co.user_identity = bytes("miner.std", 9);
-	co.extranonce_prefix = bytes(long_pfx, sizeof(long_pfx));
-	CHECK(sv2_ffi_client_standard_channel_new(&co, &status) == NULL);
-	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
-	co.extranonce_prefix = bytes(srv_pfx, (size_t)pfx_len);
+	cli_pfx = bytes(long_pfx, sizeof(long_pfx));
+	// more than 32 bytes make no prefix, so the channel is given none
+	CHECK(cli_std_new(&co, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	cli_pfx = bytes(srv_pfx, (size_t)pfx_len);
 
-	cli = sv2_ffi_client_standard_channel_new(&co, &status);
+	cli = cli_std_new(&co, &status);
 	CHECK(cli != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
 	if (!cli) {
@@ -2802,9 +3257,8 @@ static void test_client_standard_channel(void) {
 	CHECK_EQ(sv2_ffi_client_standard_channel_on_new_mining_job(cli, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_client_standard_channel_on_new_mining_job(cli, &nmj), SV2_FFI_OK);
 
-	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix(cli, long_pfx, sizeof(long_pfx)),
-	         SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
-	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix(cli, rotated_std, sizeof(rotated_std)),
+	CHECK_EQ(cli_std_set(cli, long_pfx, sizeof(long_pfx)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(cli_std_set(cli, rotated_std, sizeof(rotated_std)),
 	         SV2_FFI_OK);
 
 	memset(&snp, 0, sizeof(snp));
@@ -2847,7 +3301,7 @@ static void test_client_standard_channel(void) {
 	CHECK(memcmp(active.extranonce_prefix, srv_pfx, 12) == 0);
 
 	// restore srv_pfx so group job merkle root matches server's
-	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix(cli, srv_pfx, (uint32_t)pfx_len), SV2_FFI_OK);
+	CHECK_EQ(cli_std_set(cli, srv_pfx, (uint32_t)pfx_len), SV2_FFI_OK);
 
 	// group-channel NewExtendedMiningJob conversion on standard channel (and error paths)
 	memset(&grp, 0, sizeof(grp));
@@ -3144,20 +3598,20 @@ static void test_server_job_refusals(void) {
 
 	memset(easy, 0xff, sizeof(easy));
 	memset(long_bytes, 'x', sizeof(long_bytes));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = easy;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 1;
 	o.expected_shares_per_minute = 8.0f;
 	o.pool_tag = bytes("pool", 4);
 	o.no_version_rolling = true;
-	ext = sv2_ffi_extended_channel_new(a, &o, &status);
+	ext = ext_new(a, &o, &status);
 	o.channel_id = 9;
-	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	std = std_new(a, &o, &status);
 	grp = sv2_ffi_group_channel_new(100, 12, true, (const uint8_t *)"pool", 4, &status);
 	old = sv2_ffi_group_channel_new(101, 12, false, (const uint8_t *)"pool", 4, &status);
 	CHECK(a != NULL && ext != NULL && std != NULL && grp != NULL && old != NULL);
@@ -3175,18 +3629,18 @@ static void test_server_job_refusals(void) {
 
 	// a tag that leaves the scriptSig no room for the extranonce
 	o.pool_tag = bytes(long_bytes, 120);
-	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK(ext_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
-	CHECK(sv2_ffi_standard_channel_new(a, &o, &status) == NULL);
+	CHECK(std_new(a, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
 	o.pool_tag = bytes("pool", 4);
-	CHECK(sv2_ffi_extended_channel_new_for_job_declaration_client(a, &o, true, long_bytes, 120, &status) == NULL);
+	CHECK(ext_new_jdc(a, &o, true, long_bytes, 120, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
-	CHECK(sv2_ffi_standard_channel_new_for_job_declaration_client(a, &o, true, long_bytes, 120, &status) == NULL);
+	CHECK(std_new_jdc(a, &o, true, long_bytes, 120, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
 	// without a pool tag, the field is not read
 	o.pool_tag = bytes("\xff", 1);
-	jdc = sv2_ffi_extended_channel_new_for_job_declaration_client(a, &o, false, (const uint8_t *)"m", 1, &status);
+	jdc = ext_new_jdc(a, &o, false, (const uint8_t *)"m", 1, &status);
 	CHECK(jdc != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
 	sv2_ffi_extended_channel_free(jdc);
@@ -3394,16 +3848,16 @@ static void test_server_job_refusals(void) {
 	CHECK_EQ(sv2_ffi_extended_channel_on_set_custom_mining_job(ext, &custom, &id), SV2_FFI_ERR_CH_COINBASE);
 
 	// a new prefix the allocator has none of, and an upstream part too long
-	full = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed);
+	full = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed, NULL);
 	CHECK(full != NULL);
 	if (!full) return;
 	o.channel_id = 30;
-	jdc = sv2_ffi_extended_channel_new(full, &o, &status);
+	jdc = ext_new(full, &o, &status);
 	CHECK(jdc != NULL);
-	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, full), SV2_FFI_ERR_CH_CAPACITY);
-	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(std, full), SV2_FFI_ERR_CH_CAPACITY);
-	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(std, NULL), SV2_FFI_ERR_INVALID);
-	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(NULL, a), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(ext_rotate(ext, full), SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(std_rotate(std, full), SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(std_rotate(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(std_rotate(NULL, a), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_extranonce_prefix(std, long_bytes, 40), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
 	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_extranonce_prefix(std, NULL, 4), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_extranonce_prefix(NULL, NULL, 0), SV2_FFI_ERR_INVALID);
@@ -3608,12 +4062,12 @@ static void test_client_refusals(void) {
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.target = easy;
-	o.extranonce_prefix = bytes(prefix, sizeof(prefix));
+	cli_pfx = bytes(prefix, sizeof(prefix));
 	o.extranonce_size = 8;
-	ext = sv2_ffi_client_extended_channel_new(&o, &status);
-	jd = sv2_ffi_client_extended_channel_new(&o, &status);
+	ext = cli_ext_new(&o, &status);
+	jd = cli_ext_new(&o, &status);
 	o.channel_id = 9;
-	std = sv2_ffi_client_standard_channel_new(&o, &status);
+	std = cli_std_new(&o, &status);
 	CHECK(ext != NULL && jd != NULL && std != NULL);
 	if (!ext || !jd || !std) return;
 
@@ -3812,11 +4266,11 @@ static void test_client_refusals(void) {
 	// a proxy's client channel, with a prefix its own allocator makes under
 	// the one its upstream gave
 	up = sv2_ffi_extranonce_allocator_new_from_upstream_prefix(upstream, sizeof(upstream), local, sizeof(local), 16, 1024, 1,
-	                                                           seed);
+	                                                           seed, NULL);
 	CHECK(up != NULL);
 	if (!up) return;
 	o.channel_id = 11;
-	sub = sv2_ffi_client_extended_channel_new_with_allocator(up, &o, &status);
+	sub = cli_ext_sub(up, &o, &status);
 	CHECK(sub != NULL);
 	CHECK_EQ(status, SV2_FFI_OK);
 	if (!sub) return;
@@ -3833,33 +4287,33 @@ static void test_client_refusals(void) {
 	CHECK(memcmp(buf, long_bytes, 5) == 0 && memcmp(buf + 5, pfx + 3, 5) == 0);
 	CHECK_EQ(sv2_ffi_client_extended_channel_upstream_prefix_len(sub), 5);
 	// another prefix from the allocator
-	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(sub, up), SV2_FFI_OK);
+	CHECK_EQ(cli_ext_rotate(sub, up), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_client_extended_channel_extranonce_prefix(sub, buf, sizeof(buf)), 8);
 	CHECK(memcmp(buf, pfx, 8) != 0);
-	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(sub, NULL), SV2_FFI_ERR_INVALID);
-	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(NULL, up), SV2_FFI_ERR_INVALID);
-	CHECK(sv2_ffi_client_extended_channel_new_with_allocator(NULL, &o, &status) == NULL);
+	CHECK_EQ(cli_ext_rotate(sub, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(cli_ext_rotate(NULL, up), SV2_FFI_ERR_INVALID);
+	CHECK(cli_ext_sub(NULL, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
-	CHECK(sv2_ffi_client_extended_channel_new_with_allocator(up, NULL, &status) == NULL);
+	CHECK(cli_ext_sub(up, NULL, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
 	// more rollable bytes than the allocator leaves
 	o.extranonce_size = 20;
-	CHECK(sv2_ffi_client_extended_channel_new_with_allocator(up, &o, &status) == NULL);
+	CHECK(cli_ext_sub(up, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
 	o.extranonce_size = 8;
-	sub_std = sv2_ffi_client_standard_channel_new_with_allocator(up, &o, &status);
+	sub_std = cli_std_sub(up, &o, &status);
 	CHECK(sub_std != NULL);
 	if (!sub_std) return;
 	CHECK_EQ(sv2_ffi_client_standard_channel_extranonce_prefix(sub_std, pfx, sizeof(pfx)), 16);
 	CHECK_EQ(sv2_ffi_client_standard_channel_upstream_prefix_len(sub_std), 3);
-	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(sub_std, up), SV2_FFI_OK);
+	CHECK_EQ(cli_std_rotate(sub_std, up), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_client_standard_channel_extranonce_prefix(sub_std, buf, sizeof(buf)), 16);
 	CHECK(memcmp(buf, pfx, 16) != 0);
-	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(sub_std, NULL), SV2_FFI_ERR_INVALID);
-	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(NULL, up), SV2_FFI_ERR_INVALID);
-	CHECK(sv2_ffi_client_standard_channel_new_with_allocator(NULL, &o, &status) == NULL);
+	CHECK_EQ(cli_std_rotate(sub_std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(cli_std_rotate(NULL, up), SV2_FFI_ERR_INVALID);
+	CHECK(cli_std_sub(NULL, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
-	CHECK(sv2_ffi_client_standard_channel_new_with_allocator(up, NULL, &status) == NULL);
+	CHECK(cli_std_sub(up, NULL, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
 	{
 		// a request the channel refuses has used a prefix all the same
@@ -3868,26 +4322,26 @@ static void test_client_refusals(void) {
 
 		CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(up, &before), SV2_FFI_OK);
 		o.target = zero;
-		CHECK(sv2_ffi_client_extended_channel_new_with_allocator(up, &o, &status) == NULL);
+		CHECK(cli_ext_sub(up, &o, &status) == NULL);
 		CHECK_EQ(status, SV2_FFI_ERR_CH_TARGET);
-		CHECK(sv2_ffi_client_standard_channel_new_with_allocator(up, &o, &status) == NULL);
+		CHECK(cli_std_sub(up, &o, &status) == NULL);
 		CHECK_EQ(status, SV2_FFI_ERR_CH_TARGET);
 		o.target = easy;
 		CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(up, &after), SV2_FFI_OK);
 		CHECK_EQ(after, before + 2);
 	}
 	// an allocator with nothing left
-	full = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed);
+	full = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed, NULL);
 	CHECK(full != NULL);
 	if (!full) return;
-	jd = (sv2_ffi_client_extended_channel_free(jd), sv2_ffi_client_extended_channel_new_with_allocator(full, &o, &status));
+	jd = (sv2_ffi_client_extended_channel_free(jd), cli_ext_sub(full, &o, &status));
 	CHECK(jd != NULL);
-	CHECK(sv2_ffi_client_extended_channel_new_with_allocator(full, &o, &status) == NULL);
+	CHECK(cli_ext_sub(full, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
-	CHECK(sv2_ffi_client_standard_channel_new_with_allocator(full, &o, &status) == NULL);
+	CHECK(cli_std_sub(full, &o, &status) == NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
-	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(sub, full), SV2_FFI_ERR_CH_CAPACITY);
-	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(sub_std, full), SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(cli_ext_rotate(sub, full), SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(cli_std_rotate(sub_std, full), SV2_FFI_ERR_CH_CAPACITY);
 
 	sv2_ffi_client_extended_channel_free(sub);
 	sv2_ffi_client_standard_channel_free(sub_std);
@@ -3964,9 +4418,9 @@ static void test_utility_refusals(void) {
 	}
 
 	// an allocator whose parts do not fit its extranonce
-	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(long_bytes, 30, local, 2, 16, 1024, 1, seed) == NULL);
+	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(long_bytes, 30, local, 2, 16, 1024, 1, seed, NULL) == NULL);
 	a = sv2_ffi_extranonce_allocator_new_from_upstream_prefix(upstream, sizeof(upstream), local, sizeof(local), 16, 1024, 1,
-	                                                          seed);
+	                                                          seed, NULL);
 	CHECK(a != NULL);
 	if (!a) return;
 	CHECK_EQ(sv2_ffi_extranonce_allocator_upstream_prefix(a, out, 1), SV2_FFI_ERR_OVERFLOW);
@@ -4024,19 +4478,19 @@ static void test_block_on_template_job(void) {
 	memset(mid, 0xff, sizeof(mid));
 	mid[31] = 0;
 	memset(long_bytes, 'x', sizeof(long_bytes));
-	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed, NULL);
 	memset(&o, 0, sizeof(o));
 	o.channel_id = 7;
 	o.user_identity = bytes("worker", 6);
 	o.nominal_hash_rate = 1.0e6f;
 	o.max_target = mid;
-	o.min_extranonce_size = 8;
+	o.rollable_extranonce_size = 8;
 	o.share_batch_size = 1;
 	o.expected_shares_per_minute = 8.0f;
 	o.pool_tag = bytes("pool", 4);
-	ext = sv2_ffi_extended_channel_new(a, &o, &status);
+	ext = ext_new(a, &o, &status);
 	o.channel_id = 9;
-	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	std = std_new(a, &o, &status);
 	CHECK(a != NULL && ext != NULL && std != NULL);
 	if (!a || !ext || !std) return;
 
@@ -4129,20 +4583,20 @@ static void test_block_on_template_job(void) {
 	CHECK_EQ(sv2_ffi_extended_channel_past_job(NULL, 77, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
 
 	// a new prefix whose allocator leaves the miner fewer bytes to roll
-	narrow = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 6, 16, 0, seed);
+	narrow = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 6, 16, 0, seed, NULL);
 	CHECK(narrow != NULL);
-	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, narrow), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK_EQ(ext_rotate(ext, narrow), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
 	// a channel whose tag leaves the scriptSig room for 12 bytes of
 	// extranonce and no more
 	o.channel_id = 11;
 	o.pool_tag = bytes(long_bytes, 65);
-	tagged = sv2_ffi_extended_channel_new(a, &o, &status);
+	tagged = ext_new(a, &o, &status);
 	CHECK(tagged != NULL);
 	// a long local prefix: 20 bytes of it, and the 8 the miner rolls
-	wide = sv2_ffi_extranonce_allocator_new(long_bytes, 20, 32, 16, 0, seed);
+	wide = sv2_ffi_extranonce_allocator_new(long_bytes, 20, 32, 16, 0, seed, NULL);
 	CHECK(wide != NULL);
 	if (!tagged || !wide || !narrow) return;
-	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(tagged, wide), SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK_EQ(ext_rotate(tagged, wide), SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
 	CHECK_EQ(sv2_ffi_extended_channel_set_upstream_extranonce_prefix(tagged, long_bytes, 10),
 	         SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
 
@@ -4181,6 +4635,7 @@ int main(void) {
 	test_client_job_views();
 	test_utilities();
 	test_protocol();
+	test_extranonce_prefix();
 	test_plain_session();
 	test_standard_channel();
 	test_client_extended_channel();
