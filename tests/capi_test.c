@@ -2005,6 +2005,59 @@ static void test_protocol(void) {
 	CHECK_EQ(sv2_ffi_error_code(100000).len, 0);
 }
 
+// An unencrypted session: the same records, as plain frames.
+static void test_plain_session(void) {
+	struct Sv2FfiPlain *a = sv2_ffi_plain_new(), *b = sv2_ffi_plain_new();
+	uint8_t wire[512], target[32];
+	uint32_t consumed = 99;
+	Sv2FfiMessage m, back;
+	int n, i;
+
+	CHECK(a != NULL && b != NULL);
+	if (!a || !b) return;
+	memset(target, 0x11, sizeof(target));
+	memset(&m, 0, sizeof(m));
+	m.msg_type = SV2_FFI_MSG_SET_TARGET;
+	m.u.set_target.channel_id = 7;
+	memcpy(m.u.set_target.target, target, 32);
+	n = sv2_ffi_plain_encoded_size(&m);
+	// a 6 byte header, then the u32 channel id and the target
+	CHECK_EQ(n, 6 + 4 + 32);
+	CHECK_EQ(sv2_ffi_plain_encode(a, &m, wire, sizeof(wire)), n);
+	CHECK_EQ(sv2_ffi_plain_encode(a, &m, wire, 10), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_plain_encode(a, NULL, wire, sizeof(wire)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_plain_encode(NULL, &m, wire, sizeof(wire)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_plain_encoded_size(NULL), SV2_FFI_ERR_INVALID);
+	// a byte at a time, then the frame after it in one piece
+	for (i = 0; i < n - 1; i++) {
+		CHECK_EQ(sv2_ffi_plain_try_decode(b, wire + i, 1, &consumed, &back), SV2_FFI_NEED_MORE);
+		CHECK_EQ(consumed, 1);
+	}
+	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire + n - 1, 1, &consumed, &back), SV2_FFI_OK);
+	CHECK_EQ(back.msg_type, SV2_FFI_MSG_SET_TARGET);
+	CHECK_EQ(back.u.set_target.channel_id, 7);
+	CHECK(memcmp(back.u.set_target.target, target, 32) == 0);
+	CHECK_EQ(sv2_ffi_plain_encode(a, &m, wire, sizeof(wire)), n);
+	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)n, &consumed, &back), SV2_FFI_OK);
+	CHECK_EQ(consumed, (uint32_t)n);
+	// a frame of a type nobody knows is reported, and the session goes on
+	wire[2] = 0x7f;
+	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)n, &consumed, &back), SV2_FFI_ERR_UNSUPPORTED);
+	CHECK_EQ(consumed, (uint32_t)n);
+	wire[2] = SV2_FFI_MSG_SET_TARGET;
+	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)n, &consumed, &back), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_plain_try_decode(b, NULL, 0, &consumed, &back), SV2_FFI_NEED_MORE);
+	consumed = 99;
+	CHECK_EQ(sv2_ffi_plain_try_decode(b, NULL, 4, &consumed, &back), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(consumed, 0);
+	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)n, NULL, &back), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)n, &consumed, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_plain_try_decode(NULL, wire, (uint32_t)n, &consumed, &back), SV2_FFI_ERR_INVALID);
+	sv2_ffi_plain_free(a);
+	sv2_ffi_plain_free(b);
+	sv2_ffi_plain_free(NULL);
+}
+
 // A server that acknowledges on its own clock opens its channels with a
 // batch size of 0, and closes the batch when it is time.
 static void test_partial_share_batch(void) {
@@ -2870,6 +2923,7 @@ int main(void) {
 	test_client_job_views();
 	test_utilities();
 	test_protocol();
+	test_plain_session();
 	test_standard_channel();
 	test_client_extended_channel();
 	test_client_standard_channel();

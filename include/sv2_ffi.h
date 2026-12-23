@@ -587,6 +587,9 @@ typedef struct Sv2FfiGroupChannel Sv2FfiGroupChannel;
 // One Noise session.  Opaque to C.
 typedef struct Sv2FfiNoise Sv2FfiNoise;
 
+// One unencrypted session.  Opaque to C.
+typedef struct Sv2FfiPlain Sv2FfiPlain;
+
 // One standard channel.  Opaque to C.
 typedef struct Sv2FfiStandardChannel Sv2FfiStandardChannel;
 
@@ -4052,6 +4055,59 @@ int32_t sv2_ffi_certificate_verify(const uint8_t *certificate,
 // # Safety
 // `certificate` must point at `SV2_FFI_CERTIFICATE_SIZE` readable bytes.
 int32_t sv2_ffi_certificate_check_validity_window(const uint8_t *certificate, uint32_t now);
+
+// Create an unencrypted session: no handshake, and messages go out and
+// come in as plain frames.  Free with `sv2_ffi_plain_free()`.
+struct Sv2FfiPlain *sv2_ffi_plain_new(void);
+
+// Release a session and the last frame it decoded.  NULL is ignored.
+//
+// # Safety
+// `p` must be NULL or a pointer from `sv2_ffi_plain_new()`, not freed
+// before.
+void sv2_ffi_plain_free(struct Sv2FfiPlain *p);
+
+// The number of bytes `sv2_ffi_plain_encode()` writes for `m`: the frame
+// header and the payload.  `SV2_FFI_ERR_INVALID` for a record it refuses,
+// as `sv2_ffi_noise_encoded_size()`.
+//
+// # Safety
+// `m` must point at a record whose byte fields are readable.
+int32_t sv2_ffi_plain_encoded_size(const struct Sv2FfiMessage *m);
+
+// Encode the message in `m` into `out` as a plain frame, ready to send.
+// Returns the bytes written, `SV2_FFI_ERR_OVERFLOW` when `cap` is below
+// `sv2_ffi_plain_encoded_size()`, or `SV2_FFI_ERR_INVALID` for a record
+// `sv2_ffi_noise_encode()` refuses too.  None of these touch the session.
+//
+// # Safety
+// `p` must be a live session, `m` must point at a record whose byte
+// fields are readable, and `out` must point at `cap` writable bytes.
+int32_t sv2_ffi_plain_encode(struct Sv2FfiPlain *p,
+                             const struct Sv2FfiMessage *m,
+                             uint8_t *out,
+                             uint32_t cap);
+
+// Decode the next message from a byte stream, as
+// `sv2_ffi_noise_try_decode()` does for an encrypted one, with the same
+// returns: `SV2_FFI_OK` with the record in `*out`, whose byte fields stay
+// valid until the next decode on the session or its free;
+// `SV2_FFI_NEED_MORE` when all the input was taken and more is needed; a
+// status for a whole frame that holds no message this API returns, after
+// which the session goes on with the next frame.  `SV2_FFI_ERR_STATE` is
+// a session whose decoder reported an error of its own, on that call and
+// on every one after; a stream fed through this function is not known to
+// cause one.  `*consumed` is
+// written on every return.
+//
+// # Safety
+// `p` must be a live session, `input_buf` must point at `in_len` readable
+// bytes, and `consumed` and `out` must be writable.
+int32_t sv2_ffi_plain_try_decode(struct Sv2FfiPlain *p,
+                                 const uint8_t *input_buf,
+                                 uint32_t in_len,
+                                 uint32_t *consumed,
+                                 struct Sv2FfiMessage *out);
 
 // Whether the `flags` of a mining SetupConnection have REQUIRES_STANDARD_JOBS.
 bool sv2_ffi_has_requires_std_job(uint32_t flags);

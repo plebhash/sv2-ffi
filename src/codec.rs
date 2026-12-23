@@ -76,7 +76,7 @@ impl Sv2FfiNoise {
 }
 
 /// A plaintext frame already serialized, handed to the encoder as is.
-struct Raw<'a>(&'a [u8]);
+pub(crate) struct Raw<'a>(pub(crate) &'a [u8]);
 
 impl EncodableFrame for Raw<'_> {
     fn encoded_length(&self) -> usize {

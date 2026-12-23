@@ -52,6 +52,7 @@ mod codec;
 mod ffi;
 mod keys;
 mod messages;
+mod plain;
 mod protocol;
 
 pub use channels::*;
@@ -59,6 +60,7 @@ pub use codec::*;
 pub use ffi::Sv2FfiBytes;
 pub use keys::*;
 pub use messages::*;
+pub use plain::*;
 pub use protocol::*;
 
 // The header lets a caller move an object to another thread between calls,
@@ -66,6 +68,9 @@ pub use protocol::*;
 const _: () = {
     const fn send<T: Send>() {}
     send::<Sv2FfiNoise>();
+    send::<Sv2FfiPlain>();
+    send::<Sv2FfiGroupChannel>();
+    send::<Sv2FfiVardiff>();
     send::<Sv2FfiExtranonceAllocator>();
     send::<Sv2FfiExtendedChannel>();
     send::<Sv2FfiStandardChannel>();

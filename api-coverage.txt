@@ -84,16 +84,20 @@ noise_sv2::Responder::new = ! new_with_now_rng with the system clock; the bindin
 noise_sv2::SignatureNoiseMessage::verify = ! verify_with_now with the system clock; the binding takes `now`
 codec_sv2::Handshake::step_2 = ! step_2_with_now with the system clock; the binding takes `now`
 
-########## left out: not bound yet
-
-codec_sv2::*::WithoutNoise = ! an unencrypted session is not bound yet
-codec_sv2::*::WithoutNoise::* = ! an unencrypted session is not bound yet
-codec_sv2::Encoder = ! an unencrypted session is not bound yet
-codec_sv2::Decoder = ! an unencrypted session is not bound yet
-codec_sv2::Decoded = ! an unencrypted session is not bound yet
-
 ########## the session: codec_sv2 and noise_sv2
 
+codec_sv2::Encoder = Sv2FfiPlain
+codec_sv2::Decoder = Sv2FfiPlain
+codec_sv2::Decoded = sv2_ffi_plain_try_decode, SV2_FFI_NEED_MORE
+codec_sv2::encoder::WithoutNoise = Sv2FfiPlain
+codec_sv2::encoder::WithoutNoise::new = sv2_ffi_plain_new
+codec_sv2::encoder::WithoutNoise::encode = sv2_ffi_plain_encode
+codec_sv2::decoder::WithoutNoise = Sv2FfiPlain
+codec_sv2::decoder::WithoutNoise::new = sv2_ffi_plain_new
+codec_sv2::decoder::WithoutNoise::next_frame = sv2_ffi_plain_try_decode
+codec_sv2::decoder::WithoutNoise::read_buf = sv2_ffi_plain_try_decode
+codec_sv2::decoder::WithoutNoise::read_len = sv2_ffi_plain_try_decode
+codec_sv2::decoder::WithoutNoise::advance = sv2_ffi_plain_try_decode
 codec_sv2::Handshake = Sv2FfiNoise
 codec_sv2::Handshake::initiator = sv2_ffi_noise_initiator_new
 codec_sv2::Handshake::responder = sv2_ffi_noise_responder_new, sv2_ffi_noise_responder_new_with_authority
