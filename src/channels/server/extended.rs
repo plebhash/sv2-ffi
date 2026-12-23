@@ -50,7 +50,7 @@ fn err(e: ExtendedChannelError) -> i32 {
         }
         ExtendedChannelError::GroupJobVersionRollingNotAllowed => SV2_FFI_ERR_CH_VERSION_ROLLING,
         ExtendedChannelError::JobFactoryError(_) => SV2_FFI_ERR_CH_COINBASE,
-        _ => SV2_FFI_ERR_CH_OTHER,
+        ExtendedChannelError::InvalidJobOrigin => SV2_FFI_ERR_CH_OTHER,
     }
 }
 
@@ -77,9 +77,8 @@ unsafe fn new(
         .allocate_extended(o.min_extranonce_size as usize)
         .map_err(alloc_err)?;
     let rollable = a.inner.rollable_extranonce_size() as u16;
-    // an error drops the prefix, which stays reserved like a freed channel's
-    // an error drops the prefix, which stays reserved like a freed channel's
     let max_past_jobs = (o.max_past_jobs != 0).then_some(o.max_past_jobs as usize);
+    // an error drops the prefix, which stays reserved like a freed channel's
     let inner = match job_declaration_client {
         None => ExtendedChannel::new_for_pool(
             o.channel_id,
@@ -122,7 +121,9 @@ unsafe fn new(
 /// Returns NULL with `*status` set when the request is refused, including
 /// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8, which
 /// comes from the miner.  A request the channel refuses once its prefix is
-/// allocated (`SV2_FFI_ERR_CH_MAX_TARGET`, `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`)
+/// allocated (`SV2_FFI_ERR_CH_MAX_TARGET`, `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`,
+/// and `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` for a `pool_tag` that leaves the
+/// coinbase scriptSig no room for the extranonce)
 /// has used that prefix all the same: it stays reserved in the allocator
 /// like a freed channel's (stratum-mining/stratum#2577).  One the allocator
 /// refuses (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`)
@@ -362,14 +363,21 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_activate_job(
 /// carries, is `SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE` before the crate sees
 /// the share, and is not counted.
 ///
-/// With a block, `*coinbase_len` gets the length of the block's coinbase
-/// (the job's prefix, the extranonce and the job's suffix as handed over,
-/// no witness data), and the bytes go to `coinbase` only when that length
-/// is at most `coinbase_cap`; otherwise `*coinbase_len` is above
-/// `coinbase_cap` and `coinbase` is untouched.  The same share sent again is
-/// a duplicate, so size `coinbase` before: the job's prefix and suffix
-/// lengths plus 32 always fit.  For anything but a block `*coinbase_len` is
-/// 0.  Pass NULL, 0, NULL to skip the coinbase.
+/// With a block, `*coinbase_len` gets the length of the block's coinbase:
+/// the job's `coinbase_tx_prefix_with_bip141`, the extranonce and the job's
+/// `coinbase_tx_suffix_with_bip141`, as the job's record gives them (for a
+/// standard job, its `coinbase_tx_prefix` and `coinbase_tx_suffix`).  A job
+/// the crate built from a template or from a custom job has the BIP141
+/// marker, flag and witness in them when its outputs commit to a witness;
+/// a prebuilt job's bytes are as they were handed over.  The bytes go to
+/// `coinbase` only when that length is at most `coinbase_cap`; otherwise
+/// `*coinbase_len` is above `coinbase_cap` and `coinbase` is untouched.
+/// The same share sent again is a duplicate, so size `coinbase` before:
+/// the lengths of those two fields plus 32 always fit.  The id of the
+/// template the block's job was built from is in the job's record
+/// (`sv2_ffi_extended_channel_active_job()`, `_past_job()`).  For anything
+/// but a block `*coinbase_len` is 0.  Pass NULL, 0, NULL to skip the
+/// coinbase.
 ///
 /// # Safety
 /// `ch` must be a live channel, `share` must point at a record whose
@@ -1253,6 +1261,22 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_job_origin_custom_job(
                 buf,
                 needed,
             )
+        })())
+    })
+}
+
+/// The channel's id, written to `*out`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extended_channel_id(ch: *const Sv2FfiExtendedChannel, out: *mut u32) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
+            *out = ch.inner.get_channel_id();
+            Ok(SV2_FFI_OK)
         })())
     })
 }

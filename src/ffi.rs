@@ -6,9 +6,10 @@ use core::slice;
 use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_ERR_TRUNCATED};
 
 /// A borrowed byte range.  Encoders read from it, and take a NULL `data`
-/// when `len` is 0.  In a decoded record it points into the frame its Noise
-/// session keeps until the session's next `sv2_ffi_noise_try_decode()` or
-/// its free, never into the caller's input, and `data` is never NULL.
+/// when `len` is 0.  In a decoded record it points into the frame the
+/// session it was decoded on keeps (a Noise session or an unencrypted one)
+/// until that session's next `_try_decode()` or its free, never into the
+/// caller's input, and `data` is never NULL.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiBytes {

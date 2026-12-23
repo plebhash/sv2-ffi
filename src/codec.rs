@@ -423,8 +423,8 @@ pub unsafe extern "C" fn sv2_ffi_noise_encoded_size(m: *const Sv2FfiMessage) -> 
 }
 
 /// Encode the message in `m` and encrypt it into `out`, ready to send: the
-/// message type and the channel_msg bit of its frame are the ones mining_sv2
-/// or common_messages_sv2 assigns, and the payload goes in chunks of at most
+/// message type and the channel_msg bit of its frame are the ones its
+/// subprotocol crate assigns, and the payload goes in chunks of at most
 /// 65519 bytes, each with its own tag.  Returns the bytes written,
 /// `SV2_FFI_ERR_OVERFLOW` when `cap` is below `sv2_ffi_noise_encoded_size()`,
 /// or `SV2_FFI_ERR_INVALID` for a field out of range (a `nominal_hash_rate`

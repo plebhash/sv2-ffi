@@ -108,7 +108,8 @@ unsafe fn new(
 /// Returns NULL with `*status` set when the request is refused, including
 /// `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8.  A
 /// request the channel refuses once its prefix is allocated has used that
-/// prefix all the same, as for `sv2_ffi_extended_channel_new()`.  Free with
+/// prefix all the same, with the same codes as for
+/// `sv2_ffi_extended_channel_new()`.  Free with
 /// `sv2_ffi_standard_channel_free()`.
 ///
 /// # Safety
@@ -1082,6 +1083,22 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_job_origin_template(
                 buf,
                 needed,
             )
+        })())
+    })
+}
+
+/// The channel's id, written to `*out`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_id(ch: *const Sv2FfiStandardChannel, out: *mut u32) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
+            *out = ch.inner.get_channel_id();
+            Ok(SV2_FFI_OK)
         })())
     })
 }

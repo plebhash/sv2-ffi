@@ -27,10 +27,12 @@ use crate::messages::{Sv2FfiNewTemplate, Sv2FfiSetCustomMiningJob};
 use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_OK};
 
 pub mod extended;
+pub mod factory;
 pub mod group;
 pub mod standard;
 
 pub use extended::*;
+pub use factory::*;
 pub use group::*;
 pub use standard::*;
 
@@ -48,6 +50,9 @@ pub const SV2_FFI_JOB_ORIGIN_PREBUILT: u8 = 2;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiServerExtendedJob {
+    /// The channel id the job's message carries: the group's for a job of
+    /// a group, also once a channel has taken it
+    pub channel_id: u32,
     pub job_id: u32,
     /// One of `SV2_FFI_JOB_ORIGIN_*`
     pub origin: u8,
@@ -93,6 +98,8 @@ pub struct Sv2FfiServerExtendedJob {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiServerStandardJob {
+    /// The channel id the job's message carries
+    pub channel_id: u32,
     pub job_id: u32,
     /// One of `SV2_FFI_JOB_ORIGIN_*`
     pub origin: u8,
@@ -159,6 +166,7 @@ pub(crate) fn extended_job_out(
     )?;
     let template_id = job.get_origin().template_id();
     *out = Sv2FfiServerExtendedJob {
+        channel_id: message.channel_id,
         job_id: job.get_job_id(),
         origin: origin(job.get_origin()),
         has_template_id: template_id.is_some(),
@@ -205,6 +213,7 @@ pub(crate) fn standard_job_out(
     let mut merkle_root = [0u8; 32];
     merkle_root.copy_from_slice(job.get_merkle_root().as_bytes());
     *out = Sv2FfiServerStandardJob {
+        channel_id: job.get_job_message().channel_id,
         job_id: job.get_job_id(),
         origin: origin(job.get_origin()),
         has_template_id: template_id.is_some(),
@@ -269,6 +278,16 @@ pub(crate) fn origin_custom_job_out(
     let JobOrigin::SetCustomMiningJob(j) = origin else {
         return Err(SV2_FFI_ERR_CH_JOB_ORIGIN);
     };
+    custom_job_out(j, out, buf, needed)
+}
+
+/// Write a SetCustomMiningJob to `*out`, its byte fields into `buf`.
+pub(crate) fn custom_job_out(
+    j: &mining_sv2::SetCustomMiningJobOwned,
+    out: &mut Sv2FfiSetCustomMiningJob,
+    buf: &mut [u8],
+    needed: Option<&mut u32>,
+) -> Result<i32, i32> {
     let hashes = j.merkle_path.as_slice();
     let (merkle_path, [token, coinbase_prefix, coinbase_tx_outputs]) = lay_out_job(
         hashes,
@@ -367,7 +386,8 @@ pub(crate) unsafe fn prebuilt(j: *const Sv2FfiPrebuiltJob) -> Result<PrebuiltJob
             j.merkle_path.as_slice()?,
         )
     };
-    if path.len() % 32 != 0 {
+    // the bounds of the fields, before anything is copied
+    if path.len() % 32 != 0 || path.len() / 32 > 255 || prefix.len() > 65535 || suffix.len() > 65535 {
         return Err(SV2_FFI_ERR_INVALID);
     }
     let mut hashes = Vec::with_capacity(path.len() / 32);

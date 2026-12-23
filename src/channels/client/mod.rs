@@ -111,6 +111,9 @@ pub struct Sv2FfiClientShareAccounting {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiClientExtendedJob {
+    /// The channel id the job's message carries: the group's for a job
+    /// that came through a group
+    pub channel_id: u32,
     pub job_id: u32,
     /// False for a future job, which has no `ntime_start` yet
     pub has_ntime_start: bool,
@@ -135,6 +138,8 @@ pub struct Sv2FfiClientExtendedJob {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiClientStandardJob {
+    /// The channel id the job's message carries
+    pub channel_id: u32,
     pub job_id: u32,
     /// False for a future job, which has no `ntime_start` yet
     pub has_ntime_start: bool,

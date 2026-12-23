@@ -26,7 +26,10 @@ pub(crate) fn alloc_err(e: ExtranonceAllocatorError) -> i32 {
     match e {
         ExtranonceAllocatorError::CapacityExhausted => SV2_FFI_ERR_CH_CAPACITY,
         ExtranonceAllocatorError::InvalidRollableSize => SV2_FFI_ERR_CH_EXTRANONCE_SIZE,
-        _ => SV2_FFI_ERR_CH_OTHER,
+        // what a constructor refuses, which reaches C as its NULL
+        ExtranonceAllocatorError::ExceedsMaxLength
+        | ExtranonceAllocatorError::ZeroMaxChannels
+        | ExtranonceAllocatorError::PrefixExceedsTotalLength => SV2_FFI_ERR_CH_OTHER,
     }
 }
 

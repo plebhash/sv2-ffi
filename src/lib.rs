@@ -1,9 +1,9 @@
 //! sv2_ffi: a C API over the Stratum V2 Reference Implementation crates.
 //!
 //! For C programs that speak Stratum V2 with SRI's own code underneath:
-//! the first one is DATUM Gateway, whose SV2 server is plain C.  The API is
-//! cut to what a pool-side SV2 server needs today and laid out the way
-//! the UniFFI crate of sv2-uniffi is:
+//! the first one is DATUM Gateway, whose SV2 server is plain C.  The API
+//! covers the public API of the crates it wraps and is laid out the way the
+//! UniFFI crate of sv2-uniffi is:
 //!
 //! - `codec`: one Noise session per connection.  The handshake as responder
 //!   (and as initiator, for tests and benchmarks) and the encrypted
@@ -11,6 +11,7 @@
 //!   chunking and the receive side reassembly; the authority key and
 //!   certificate come from `noise_sv2`.  The session takes and hands out
 //!   whole messages: a caller never sees a frame header.
+//! - `plain`: the same for a connection that is not encrypted.
 //! - `messages`: the common, mining, template distribution and job declaration messages as plain C records, and the
 //!   field-by-field conversions between them and the crates' structs.
 //!   Which message a frame holds is decided by `parsers_sv2`, SRI's own
@@ -20,8 +21,10 @@
 //!   certificate the authority issues for a responder's static key.
 //! - `channels`: server-side and client-side mining channels through
 //!   `channels_sv2`: an extranonce allocator, extended and standard channels
-//!   that keep jobs, validate shares and maintain share accounting, and the
-//!   client group channel, which keeps its members and the jobs they share.
+//!   that keep jobs, validate shares and maintain share accounting, the
+//!   group channels, which keep their members and the jobs they share, a
+//!   job factory, a vardiff state and the crate's utilities.
+//! - `protocol`: what the message crates have next to their messages.
 //!
 //! Memory rules, which hold for every function here:
 //!
@@ -31,9 +34,10 @@
 //!   the frame the session decoded it from, which the session keeps until
 //!   its next decode.
 //! - The Rust allocations a caller holds are the objects of the `_new()`
-//!   functions, each released with its `_free()`: a `Sv2FfiNoise` per
-//!   connection, and in `channels` an allocator and a channel object per
-//!   channel, which keeps the jobs it was given.  The crates allocate
+//!   functions, each released with its `_free()`: a `Sv2FfiNoise` or a
+//!   `Sv2FfiPlain` per connection, and in `channels` an allocator, a
+//!   channel object per channel, which keeps the jobs it was given, a job
+//!   factory and a vardiff state.  The crates allocate
 //!   internally while they work; nothing else outlives a call.
 //!
 //! Every function returns `SV2_FFI_OK` (0), a positive byte count where the
@@ -71,6 +75,7 @@ const _: () = {
     send::<Sv2FfiPlain>();
     send::<Sv2FfiGroupChannel>();
     send::<Sv2FfiVardiff>();
+    send::<channels::server::factory::Sv2FfiJobFactory>();
     send::<Sv2FfiExtranonceAllocator>();
     send::<Sv2FfiExtendedChannel>();
     send::<Sv2FfiStandardChannel>();
@@ -81,7 +86,8 @@ const _: () = {
 
 /// Success
 pub const SV2_FFI_OK: i32 = 0;
-/// `sv2_ffi_noise_try_decode()`: more input is needed
+/// `sv2_ffi_noise_try_decode()` and `sv2_ffi_plain_try_decode()`: more
+/// input is needed
 pub const SV2_FFI_NEED_MORE: i32 = 1;
 /// A frame ended before the message it holds did
 pub const SV2_FFI_ERR_TRUNCATED: i32 = -1;
@@ -109,7 +115,7 @@ pub const SV2_FFI_ERR_UNSUPPORTED: i32 = -9;
 /// return a pointer return NULL instead, and those that return nothing
 /// return.
 pub const SV2_FFI_ERR_INTERNAL: i32 = -10;
-/// A certificate of a version other than the supported one (0).  The
+/// A certificate of a version other than `SV2_FFI_CERTIFICATE_VERSION`.  The
 /// version is checked before the signature
 pub const SV2_FFI_ERR_CERT_VERSION: i32 = -11;
 /// A certificate whose validity window ends before it starts.  From
@@ -140,6 +146,8 @@ pub const SV2_FFI_CERTIFICATE_SIZE: usize = 74;
 /// Seconds a clock may be off either side of a certificate's validity
 /// window before the certificate is refused
 pub const SV2_FFI_CERTIFICATE_TIME_LEEWAY: u32 = 10;
+/// The version of a certificate that verifies
+pub const SV2_FFI_CERTIFICATE_VERSION: u16 = 0;
 
 // cbindgen only sees literals, so tie each one to the crate it comes from.
 const _: () = {
@@ -147,6 +155,5 @@ const _: () = {
     assert!(SV2_FFI_ACT2_SIZE == noise_sv2::INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE);
     assert!(SV2_FFI_CERTIFICATE_SIZE == noise_sv2::SIGNATURE_NOISE_MESSAGE_SIZE);
     assert!(SV2_FFI_CERTIFICATE_TIME_LEEWAY == noise_sv2::CERTIFICATE_TIME_LEEWAY);
-    // the doc of SV2_FFI_ERR_CERT_VERSION states the number
-    assert!(noise_sv2::CERTIFICATE_VERSION == 0);
+    assert!(SV2_FFI_CERTIFICATE_VERSION == noise_sv2::CERTIFICATE_VERSION);
 };

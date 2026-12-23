@@ -12,6 +12,7 @@ use crate::channels::client::{
     new_standard_job, set_new_prev_hash, wire_prefix, wire_prefix_bytes, Sv2FfiChainTip, Sv2FfiClientChannelOpen,
     Sv2FfiClientShareAccounting, Sv2FfiClientStandardJob,
 };
+use crate::channels::extranonce::{alloc_err, Sv2FfiExtranonceAllocator};
 use crate::channels::server::{chain_tip, hash_out, le_target, user_identity};
 use crate::channels::{
     SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID,
@@ -40,16 +41,24 @@ fn err(e: StandardChannelError) -> i32 {
 
 /// # Safety
 /// As `sv2_ffi_client_standard_channel_new()`.
-unsafe fn new(o: *const Sv2FfiClientChannelOpen) -> Result<Sv2FfiClientStandardChannel, i32> {
+unsafe fn new(
+    o: *const Sv2FfiClientChannelOpen,
+    // where the prefix comes from, when not from `o.extranonce_prefix`
+    allocator: *mut Sv2FfiExtranonceAllocator,
+) -> Result<Sv2FfiClientStandardChannel, i32> {
     // SAFETY: forwarded to the caller
     let o = unsafe { obj(o)? };
     // SAFETY: forwarded to the caller
-    let (user, target, prefix) = unsafe {
-        (
-            user_identity(&o.user_identity)?,
-            le_target(o.target)?,
-            wire_prefix_bytes(&o.extranonce_prefix)?,
-        )
+    let (user, target) = unsafe { (user_identity(&o.user_identity)?, le_target(o.target)?) };
+    let prefix = if allocator.is_null() {
+        // SAFETY: forwarded to the caller
+        unsafe { wire_prefix_bytes(&o.extranonce_prefix)? }
+    } else {
+        // SAFETY: forwarded to the caller
+        let a = unsafe { obj_mut(allocator)? };
+        // an error after this drops the prefix, which stays reserved like
+        // a freed channel's
+        a.inner.allocate_standard().map_err(alloc_err)?.into()
     };
     let inner = StandardChannel::new(
         o.channel_id,
@@ -81,7 +90,7 @@ pub unsafe extern "C" fn sv2_ffi_client_standard_channel_new(
 ) -> *mut Sv2FfiClientStandardChannel {
     guard(core::ptr::null_mut(), || {
         // SAFETY: forwarded to the caller
-        let r = unsafe { new(o) };
+        let r = unsafe { new(o, core::ptr::null_mut()) };
         let (p, s) = match r {
             Ok(ch) => (Box::into_raw(Box::new(ch)), SV2_FFI_OK),
             Err(e) => (core::ptr::null_mut(), e),
@@ -295,6 +304,7 @@ fn job_record(job: &StandardJob) -> Result<Sv2FfiClientStandardJob, i32> {
     let mut extranonce_prefix = [0u8; 32];
     extranonce_prefix[..pfx.len()].copy_from_slice(pfx);
     Ok(Sv2FfiClientStandardJob {
+        channel_id: job.job_message.channel_id,
         job_id: job.job_message.job_id,
         has_ntime_start: ntime_start.is_some(),
         ntime_start: ntime_start.unwrap_or(0),
@@ -846,6 +856,89 @@ pub unsafe extern "C" fn sv2_ffi_client_standard_channel_rejected_shares(
             out[..code.len()].copy_from_slice(code.as_bytes());
             *count = n;
             Ok(code.len() as i32)
+        })())
+    })
+}
+
+/// Open a client standard channel whose extranonce prefix comes from
+/// `allocator` and not from `o.extranonce_prefix`, which is not read: for
+/// a proxy that sub-allocates the extranonce space its upstream gave it
+/// (`sv2_ffi_extranonce_allocator_new_from_upstream_prefix()`).  The prefix
+/// is allocated for the whole extranonce, as for a server standard channel.
+/// Otherwise as `sv2_ffi_client_standard_channel_new()`, with the allocator's
+/// refusal (`SV2_FFI_ERR_CH_CAPACITY`).
+/// A request the channel refuses once its prefix is allocated has used
+/// that prefix all the same: it stays reserved in the allocator like a
+/// freed channel's.
+///
+/// # Safety
+/// As `sv2_ffi_client_standard_channel_new()`; `allocator` must be a live
+/// allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_standard_channel_new_with_allocator(
+    allocator: *mut Sv2FfiExtranonceAllocator,
+    o: *const Sv2FfiClientChannelOpen,
+    status: *mut i32,
+) -> *mut Sv2FfiClientStandardChannel {
+    guard(core::ptr::null_mut(), || {
+        let r = if allocator.is_null() {
+            Err(SV2_FFI_ERR_INVALID)
+        } else {
+            // SAFETY: forwarded to the caller
+            unsafe { new(o, allocator) }
+        };
+        let (p, s) = match r {
+            Ok(ch) => (Box::into_raw(Box::new(ch)), SV2_FFI_OK),
+            Err(e) => (core::ptr::null_mut(), e),
+        };
+        // SAFETY: forwarded to the caller
+        if let Ok(status) = unsafe { obj_mut(status) } {
+            *status = s;
+        }
+        p
+    })
+}
+
+/// Give the channel a new extranonce prefix from `allocator`, as
+/// `sv2_ffi_client_standard_channel_set_extranonce_prefix()` does with bytes.
+/// The previous prefix, when it came from an allocator too, is not
+/// released here: its slot stays reserved for as long as a future, active
+/// or past job created under it remains.  `SV2_FFI_ERR_CH_CAPACITY` when the
+/// allocator has none left, with nothing allocated.
+///
+/// # Safety
+/// `ch` must be a live channel and `allocator` a live allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(
+    ch: *mut Sv2FfiClientStandardChannel,
+    allocator: *mut Sv2FfiExtranonceAllocator,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, a) = unsafe { (obj_mut(ch)?, obj_mut(allocator)?) };
+            let prefix = a.inner.allocate_standard().map_err(alloc_err)?;
+            ch.inner.set_extranonce_prefix(prefix.into()).map_err(err)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The channel's id, written to `*out`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_standard_channel_id(
+    ch: *const Sv2FfiClientStandardChannel,
+    out: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
+            *out = ch.inner.get_channel_id();
+            Ok(SV2_FFI_OK)
         })())
     })
 }

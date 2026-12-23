@@ -7,8 +7,10 @@
  *   ./test.sh          (builds the library, runs cargo test and this)
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <time.h>
 
@@ -461,6 +463,83 @@ static void test_transport_and_messages(void) {
 		CHECK(memcmp(back.u.declare_mining_job.wtxid_list.data, wtxids, sizeof(wtxids)) == 0);
 		CHECK(str_eq(back.u.declare_mining_job.mining_job_token, "tok"));
 		m.u.declare_mining_job.wtxid_list_count = 3;
+		CHECK_EQ(sv2_ffi_noise_encoded_size(&m), SV2_FFI_ERR_INVALID);
+		// a token longer than its field
+		m.u.declare_mining_job.wtxid_list_count = 2;
+		{
+			static const uint8_t token[256] = {'a'};
+
+			m.u.declare_mining_job.mining_job_token = bytes(token, sizeof(token));
+			CHECK_EQ(sv2_ffi_noise_encoded_size(&m), SV2_FFI_ERR_INVALID);
+		}
+	}
+	// the other lists: positions of 2 bytes each, transactions again, a
+	// merkle path, and each of them empty
+	{
+		static const uint8_t positions[] = {1, 0, 5, 0};
+		static const uint8_t txs[] = {1, 0, 0, 0xaa, 2, 0, 0, 0xbb, 0xcc};
+		uint8_t path[64];
+
+		memset(&m, 0, sizeof(m));
+		m.msg_type = SV2_FFI_MSG_PROVIDE_MISSING_TRANSACTIONS;
+		m.u.provide_missing_transactions.request_id = 3;
+		m.u.provide_missing_transactions.unknown_tx_position_list_count = 2;
+		m.u.provide_missing_transactions.unknown_tx_position_list = bytes(positions, sizeof(positions));
+		CHECK_EQ(send_msg(server, miner, &m, 3, 0, &back), SV2_FFI_OK);
+		CHECK_EQ(back.msg_type, SV2_FFI_MSG_PROVIDE_MISSING_TRANSACTIONS);
+		CHECK_EQ(back.u.provide_missing_transactions.request_id, 3);
+		CHECK_EQ(back.u.provide_missing_transactions.unknown_tx_position_list_count, 2);
+		CHECK(bytes_eq(back.u.provide_missing_transactions.unknown_tx_position_list, positions, sizeof(positions)));
+		m.u.provide_missing_transactions.unknown_tx_position_list_count = 3;
+		CHECK_EQ(sv2_ffi_noise_encoded_size(&m), SV2_FFI_ERR_INVALID);
+		m.u.provide_missing_transactions.unknown_tx_position_list_count = 0;
+		m.u.provide_missing_transactions.unknown_tx_position_list = bytes(NULL, 0);
+		CHECK_EQ(send_msg(server, miner, &m, 4096, 0, &back), SV2_FFI_OK);
+		CHECK_EQ(back.u.provide_missing_transactions.unknown_tx_position_list_count, 0);
+		CHECK(back.u.provide_missing_transactions.unknown_tx_position_list.len == 0 &&
+		      back.u.provide_missing_transactions.unknown_tx_position_list.data != NULL);
+
+		memset(&m, 0, sizeof(m));
+		m.msg_type = SV2_FFI_MSG_PROVIDE_MISSING_TRANSACTIONS_SUCCESS;
+		m.u.provide_missing_transactions_success.request_id = 3;
+		m.u.provide_missing_transactions_success.transaction_list_count = 2;
+		m.u.provide_missing_transactions_success.transaction_list = bytes(txs, sizeof(txs));
+		CHECK_EQ(send_msg(miner, server, &m, 2, 0, &back), SV2_FFI_OK);
+		CHECK_EQ(back.msg_type, SV2_FFI_MSG_PROVIDE_MISSING_TRANSACTIONS_SUCCESS);
+		CHECK_EQ(back.u.provide_missing_transactions_success.transaction_list_count, 2);
+		CHECK(bytes_eq(back.u.provide_missing_transactions_success.transaction_list, txs, sizeof(txs)));
+		// a transaction that says it is longer than what is left
+		m.u.provide_missing_transactions_success.transaction_list = bytes(txs, sizeof(txs) - 1);
+		CHECK_EQ(sv2_ffi_noise_encoded_size(&m), SV2_FFI_ERR_INVALID);
+		m.u.provide_missing_transactions_success.transaction_list_count = 0;
+		m.u.provide_missing_transactions_success.transaction_list = bytes(NULL, 0);
+		CHECK_EQ(send_msg(miner, server, &m, 4096, 0, &back), SV2_FFI_OK);
+		CHECK_EQ(back.u.provide_missing_transactions_success.transaction_list_count, 0);
+		CHECK(back.u.provide_missing_transactions_success.transaction_list.data != NULL);
+
+		memset(path, 0x6b, sizeof(path));
+		memset(&m, 0, sizeof(m));
+		m.msg_type = SV2_FFI_MSG_NEW_TEMPLATE;
+		m.u.new_template.template_id = 4;
+		m.u.new_template.future_template = true;
+		m.u.new_template.coinbase_prefix = bytes("\x52", 1);
+		m.u.new_template.coinbase_tx_outputs_count = 1;
+		m.u.new_template.coinbase_tx_outputs = bytes(txs, sizeof(txs));
+		m.u.new_template.merkle_path_count = 2;
+		m.u.new_template.merkle_path = bytes(path, sizeof(path));
+		CHECK_EQ(send_msg(server, miner, &m, 7, 0, &back), SV2_FFI_OK);
+		CHECK_EQ(back.msg_type, SV2_FFI_MSG_NEW_TEMPLATE);
+		CHECK(back.u.new_template.template_id == 4 && back.u.new_template.future_template);
+		CHECK_EQ(back.u.new_template.merkle_path_count, 2);
+		CHECK(bytes_eq(back.u.new_template.merkle_path, path, sizeof(path)));
+		CHECK(bytes_eq(back.u.new_template.coinbase_tx_outputs, txs, sizeof(txs)));
+		m.u.new_template.merkle_path_count = 3;
+		CHECK_EQ(sv2_ffi_noise_encoded_size(&m), SV2_FFI_ERR_INVALID);
+
+		// a string that is not printable ASCII
+		memset(&m, 0, sizeof(m));
+		m.msg_type = SV2_FFI_MSG_ALLOCATE_MINING_JOB_TOKEN;
+		m.u.allocate_mining_job_token.user_identifier = bytes("\xff", 1);
 		CHECK_EQ(sv2_ffi_noise_encoded_size(&m), SV2_FFI_ERR_INVALID);
 	}
 
@@ -2115,6 +2194,50 @@ static void test_plain_session(void) {
 	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)n, NULL, &back), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)n, &consumed, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_plain_try_decode(NULL, wire, (uint32_t)n, &consumed, &back), SV2_FFI_ERR_INVALID);
+	// a frame that ends before its message does, then a good one
+	{
+		uint8_t bad[9] = {0, 0, SV2_FFI_MSG_SET_TARGET, 3, 0, 0, 1, 2, 3};
+
+		bad[1] = 0x80; // the channel_msg bit SetTarget has
+		CHECK_EQ(sv2_ffi_plain_try_decode(b, bad, sizeof(bad), &consumed, &back), SV2_FFI_ERR_TRUNCATED);
+		CHECK_EQ(consumed, sizeof(bad));
+		CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)n, &consumed, &back), SV2_FFI_OK);
+		CHECK_EQ(back.u.set_target.channel_id, 7);
+	}
+	// a template distribution message, whose byte fields stay valid until
+	// the session's next decode
+	{
+		static const uint8_t outputs[] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0x51};
+		uint8_t path[32];
+		int len;
+
+		memset(path, 0x3c, sizeof(path));
+		memset(&m, 0, sizeof(m));
+		m.msg_type = SV2_FFI_MSG_NEW_TEMPLATE;
+		m.u.new_template.template_id = 9;
+		m.u.new_template.coinbase_prefix = bytes("\x52", 1);
+		m.u.new_template.coinbase_tx_outputs_count = 1;
+		m.u.new_template.coinbase_tx_outputs = bytes(outputs, sizeof(outputs));
+		m.u.new_template.merkle_path_count = 1;
+		m.u.new_template.merkle_path = bytes(path, sizeof(path));
+		len = sv2_ffi_plain_encoded_size(&m);
+		CHECK(len > 0 && (size_t)len <= sizeof(wire));
+		CHECK_EQ(sv2_ffi_plain_encode(a, &m, wire, sizeof(wire)), len);
+		CHECK_EQ(sv2_ffi_plain_try_decode(b, wire, (uint32_t)len, &consumed, &back), SV2_FFI_OK);
+		// the caller's buffer can go: the record points into the session
+		memset(wire, 0, sizeof(wire));
+		CHECK_EQ(back.msg_type, SV2_FFI_MSG_NEW_TEMPLATE);
+		CHECK_EQ(back.u.new_template.template_id, 9);
+		CHECK(bytes_eq(back.u.new_template.coinbase_tx_outputs, outputs, sizeof(outputs)));
+		CHECK(bytes_eq(back.u.new_template.merkle_path, path, sizeof(path)));
+		// records the encoder refuses
+		m.u.new_template.merkle_path_count = 2;
+		CHECK_EQ(sv2_ffi_plain_encoded_size(&m), SV2_FFI_ERR_INVALID);
+		CHECK_EQ(sv2_ffi_plain_encode(a, &m, wire, sizeof(wire)), SV2_FFI_ERR_INVALID);
+		m.msg_type = 0xee;
+		CHECK_EQ(sv2_ffi_plain_encoded_size(&m), SV2_FFI_ERR_INVALID);
+		CHECK_EQ(sv2_ffi_plain_encode(a, &m, wire, sizeof(wire)), SV2_FFI_ERR_INVALID);
+	}
 	sv2_ffi_plain_free(a);
 	sv2_ffi_plain_free(b);
 	sv2_ffi_plain_free(NULL);
@@ -2971,6 +3094,1074 @@ static void test_client_group_channel(void) {
 	sv2_ffi_client_group_channel_free(NULL);
 }
 
+static const uint8_t tpl_outputs[] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63, 113, 209, 222, 253,
+	63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137, 121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
+};
+// one output: 50 BTC to a P2WPKH script
+static const uint8_t reward_50btc[] = {
+	1, 0, 0xf2, 0x05, 0x2a, 0x01, 0, 0, 0, 22, 0, 20, 235, 225, 183, 220, 194,
+	147, 204, 170, 14, 231, 67, 168, 111, 137, 223, 130, 88, 194, 8, 252,
+};
+static const uint8_t tpl_prefix[] = {82, 0};
+
+static void a_template(Sv2FfiNewTemplate *t, uint64_t id, bool future) {
+	memset(t, 0, sizeof(*t));
+	t->template_id = id;
+	t->future_template = future;
+	t->version = 0x20000000;
+	t->coinbase_tx_version = 2;
+	t->coinbase_prefix = bytes(tpl_prefix, sizeof(tpl_prefix));
+	t->coinbase_tx_input_sequence = 0xffffffff;
+	t->coinbase_tx_value_remaining = 5000000000ull;
+	t->coinbase_tx_outputs_count = 1;
+	t->coinbase_tx_outputs = bytes(tpl_outputs, sizeof(tpl_outputs));
+	t->merkle_path = bytes(NULL, 0);
+}
+
+// What the server channels refuse when the crate builds their jobs, and
+// what becomes of the jobs a new one replaces.
+static void test_server_job_refusals(void) {
+	static const uint8_t local[2] = {0xaa, 0xbb};
+	uint8_t easy[32], buf[1024], long_bytes[130], tip[32] = {0x21}, hash[32];
+	char code[64];
+	struct Sv2FfiExtranonceAllocator *a, *full;
+	struct Sv2FfiExtendedChannel *ext, *jdc;
+	struct Sv2FfiStandardChannel *std;
+	struct Sv2FfiGroupChannel *grp, *old;
+	Sv2FfiChannelOpen o;
+	Sv2FfiNewTemplate t, origin;
+	Sv2FfiSetNewPrevHashTemplate snp;
+	Sv2FfiSetCustomMiningJob custom;
+	Sv2FfiServerExtendedJob job;
+	Sv2FfiServerStandardJob sjob;
+	Sv2FfiSubmitSharesStandard share;
+	Sv2FfiPrebuiltJob pj;
+	Sv2FfiChainTip ct;
+	uint32_t id = 99, first = 0, second = 0, group_job = 0, needed = 99, ids[4], n = 99;
+	int32_t status = 99;
+	float f = 0;
+
+	memset(easy, 0xff, sizeof(easy));
+	memset(long_bytes, 'x', sizeof(long_bytes));
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 7;
+	o.user_identity = bytes("worker", 6);
+	o.nominal_hash_rate = 1.0e6f;
+	o.max_target = easy;
+	o.min_extranonce_size = 8;
+	o.share_batch_size = 1;
+	o.expected_shares_per_minute = 8.0f;
+	o.pool_tag = bytes("pool", 4);
+	o.no_version_rolling = true;
+	ext = sv2_ffi_extended_channel_new(a, &o, &status);
+	o.channel_id = 9;
+	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	grp = sv2_ffi_group_channel_new(100, 12, true, (const uint8_t *)"pool", 4, &status);
+	old = sv2_ffi_group_channel_new(101, 12, false, (const uint8_t *)"pool", 4, &status);
+	CHECK(a != NULL && ext != NULL && std != NULL && grp != NULL && old != NULL);
+	if (!a || !ext || !std || !grp || !old) return;
+	CHECK_EQ(sv2_ffi_standard_channel_set_target(std, easy), SV2_FFI_OK);
+
+	CHECK_EQ(sv2_ffi_extended_channel_id(ext, &id), SV2_FFI_OK);
+	CHECK_EQ(id, 7);
+	CHECK_EQ(sv2_ffi_standard_channel_id(std, &id), SV2_FFI_OK);
+	CHECK_EQ(id, 9);
+	CHECK_EQ(sv2_ffi_extended_channel_id(NULL, &id), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_id(ext, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_id(NULL, &id), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_id(std, NULL), SV2_FFI_ERR_INVALID);
+
+	// a tag that leaves the scriptSig no room for the extranonce
+	o.pool_tag = bytes(long_bytes, 120);
+	CHECK(sv2_ffi_extended_channel_new(a, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK(sv2_ffi_standard_channel_new(a, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	o.pool_tag = bytes("pool", 4);
+	CHECK(sv2_ffi_extended_channel_new_for_job_declaration_client(a, &o, true, long_bytes, 120, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK(sv2_ffi_standard_channel_new_for_job_declaration_client(a, &o, true, long_bytes, 120, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	// without a pool tag, the field is not read
+	o.pool_tag = bytes("\xff", 1);
+	jdc = sv2_ffi_extended_channel_new_for_job_declaration_client(a, &o, false, (const uint8_t *)"m", 1, &status);
+	CHECK(jdc != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	sv2_ffi_extended_channel_free(jdc);
+	o.pool_tag = bytes("pool", 4);
+
+	// a template that is not a future one needs the chain tip
+	a_template(&t, 1, false);
+	CHECK_EQ(sv2_ffi_extended_channel_on_new_template(ext, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_CH_CHAIN_TIP);
+	CHECK_EQ(sv2_ffi_standard_channel_on_new_template(std, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_CH_CHAIN_TIP);
+	CHECK_EQ(sv2_ffi_group_channel_on_new_template(grp, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_CH_CHAIN_TIP);
+	// reward outputs that do not add up to what the template leaves
+	a_template(&t, 1, true);
+	t.coinbase_tx_value_remaining = 1;
+	CHECK_EQ(sv2_ffi_extended_channel_on_new_template(ext, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_CH_COINBASE);
+	CHECK_EQ(sv2_ffi_standard_channel_on_new_template(std, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_CH_COINBASE);
+	CHECK_EQ(sv2_ffi_group_channel_on_new_template(grp, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_CH_COINBASE);
+	// template outputs the crate cannot read
+	a_template(&t, 1, true);
+	t.coinbase_tx_outputs = bytes(tpl_outputs, 3);
+	CHECK_EQ(sv2_ffi_extended_channel_on_new_template(ext, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_CH_COINBASE);
+	// a coinbase_prefix that leaves the scriptSig no room
+	a_template(&t, 1, true);
+	t.coinbase_prefix = bytes(long_bytes, 90);
+	CHECK_EQ(sv2_ffi_extended_channel_on_new_template(ext, &t, reward_50btc, sizeof(reward_50btc)),
+	         SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK_EQ(sv2_ffi_standard_channel_on_new_template(std, &t, reward_50btc, sizeof(reward_50btc)),
+	         SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK_EQ(sv2_ffi_group_channel_on_new_template(grp, &t, reward_50btc, sizeof(reward_50btc)),
+	         SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK_EQ(sv2_ffi_standard_channel_on_new_template(NULL, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_on_new_template(std, NULL, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_group_channel_on_new_template(NULL, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_group_channel_on_new_template(grp, NULL, reward_50btc, sizeof(reward_50btc)), SV2_FFI_ERR_INVALID);
+
+	// a future job on each, found by its template, with the channel id
+	// its message carries
+	a_template(&t, 1, true);
+	CHECK_EQ(sv2_ffi_extended_channel_on_new_template(ext, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_on_new_template(std, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_group_channel_on_new_template(grp, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job_id_from_template_id(std, 1, &first), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job_id_from_template_id(std, 5, &id), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job_id_from_template_id(std, 1, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job_id_from_template_id(NULL, 1, &id), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_group_channel_future_job_id_from_template_id(grp, 1, &group_job), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_group_channel_future_job_id_from_template_id(grp, 1, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_group_channel_future_job_id_from_template_id(NULL, 1, &id), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job(std, first, &sjob, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK(sjob.job_id == first && sjob.channel_id == 9 && !sjob.has_ntime_start);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job(std, first + 9, &sjob, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job(std, first, &sjob, NULL, 0, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job(std, first, NULL, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_future_job(NULL, first, &sjob, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_future_job_id_from_template_id(ext, 1, &id), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_future_job(ext, id, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK_EQ(job.channel_id, 7);
+	CHECK_EQ(sv2_ffi_group_channel_future_job(grp, group_job, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK_EQ(job.channel_id, 100);
+
+	// a SetNewPrevHash for a template none of the future jobs came from
+	memset(&snp, 0, sizeof(snp));
+	snp.template_id = 5;
+	memcpy(snp.prev_hash, tip, 32);
+	snp.ntime_start = 1700000000;
+	snp.n_bits = 0x1d00ffff;
+	memset(snp.target, 0xff, 32);
+	CHECK_EQ(sv2_ffi_extended_channel_on_set_new_prev_hash(ext, &snp), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_standard_channel_on_set_new_prev_hash(std, &snp), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_group_channel_on_set_new_prev_hash(grp, &snp), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_group_channel_chain_tip(grp, &ct), SV2_FFI_ERR_CH_CHAIN_TIP);
+	CHECK_EQ(sv2_ffi_standard_channel_on_set_new_prev_hash(NULL, &snp), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_on_set_new_prev_hash(std, NULL), SV2_FFI_ERR_INVALID);
+	snp.template_id = 1;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_on_set_new_prev_hash(ext, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_on_set_new_prev_hash(std, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_group_channel_on_set_new_prev_hash(grp, &snp), SV2_FFI_OK);
+
+	// what the standard channel's share accounting can be asked
+	memset(&share, 0, sizeof(share));
+	share.channel_id = 9;
+	share.sequence_number = 1;
+	share.job_id = first + 50;
+	share.ntime = 1700000001;
+	share.version = 0x20000000;
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &share, hash, NULL, 0, NULL), SV2_FFI_ERR_SHARE_JOB_ID);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares(std, 0, (uint8_t *)code, sizeof(code), &n), 14);
+	CHECK(memcmp(code, "invalid-job-id", 14) == 0 && n == 1);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares(std, 0, (uint8_t *)code, 3, &n), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares(std, 1, (uint8_t *)code, sizeof(code), &n), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares(std, 0, (uint8_t *)code, sizeof(code), NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares(NULL, 0, (uint8_t *)code, sizeof(code), &n), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares_error_count(std, (const uint8_t *)"invalid-job-id", 14, &n), SV2_FFI_OK);
+	CHECK_EQ(n, 1);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares_error_count(std, (const uint8_t *)"\xff", 1, &n), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares_error_count(std, NULL, 4, &n), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares_error_count(std, (const uint8_t *)"x", 1, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares_error_count(NULL, (const uint8_t *)"x", 1, &n), SV2_FFI_ERR_INVALID);
+	share.job_id = first;
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &share, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_standard_channel_is_share_seen(std, hash), 1);
+	CHECK_EQ(sv2_ffi_standard_channel_is_share_seen(std, easy), 0);
+	CHECK_EQ(sv2_ffi_standard_channel_is_share_seen(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_is_share_seen(NULL, hash), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_seen_shares_budget_exhausted(std), 0);
+	CHECK_EQ(sv2_ffi_standard_channel_seen_shares_budget_exhausted(NULL), SV2_FFI_ERR_INVALID);
+
+	// a second template under the tip: the first job is a past one
+	a_template(&t, 2, false);
+	CHECK_EQ(sv2_ffi_standard_channel_on_new_template(std, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_active_job(std, &sjob, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	second = sjob.job_id;
+	CHECK(second != first);
+	CHECK_EQ(sv2_ffi_standard_channel_past_job(std, first, &sjob, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK_EQ(sjob.job_id, first);
+	CHECK_EQ(sv2_ffi_standard_channel_past_job(std, second, &sjob, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_standard_channel_past_job(std, first, &sjob, NULL, 0, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_standard_channel_past_job(NULL, first, &sjob, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+	// the group keeps no past job: the one a new one replaces is gone
+	CHECK_EQ(sv2_ffi_group_channel_on_new_template(grp, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_group_channel_active_job(grp, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK(job.job_id != group_job);
+	CHECK_EQ(sv2_ffi_group_channel_job_origin_template(grp, group_job, &origin, buf, sizeof(buf), &needed),
+	         SV2_FFI_ERR_CH_JOB_ID);
+	group_job = job.job_id;
+
+	// a group's job that allows version rolling, for a channel that does not
+	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, grp, group_job), SV2_FFI_ERR_CH_VERSION_ROLLING);
+	// a group's job from under an older tip than the channel's
+	snp.template_id = 9;
+	snp.ntime_start = 1600000000;
+	CHECK_EQ(sv2_ffi_group_channel_on_set_new_prev_hash(old, &snp), SV2_FFI_OK);
+	memset(&pj, 0, sizeof(pj));
+	pj.version = 0x20000000;
+	pj.has_ntime_start = true;
+	pj.ntime_start = 1600000000;
+	pj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	pj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	pj.merkle_path = bytes(NULL, 0);
+	CHECK_EQ(sv2_ffi_group_channel_prebuilt_job(old, &pj, &id), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, old, id), SV2_FFI_ERR_CH_NTIME_START);
+	CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(std, old, id), SV2_FFI_ERR_CH_NTIME_START);
+	CHECK_EQ(sv2_ffi_standard_channel_on_group_channel_job(NULL, old, id), SV2_FFI_ERR_INVALID);
+	// a prebuilt job has no template to hand out
+	CHECK_EQ(sv2_ffi_group_channel_job_origin_template(old, id, &origin, buf, sizeof(buf), &needed),
+	         SV2_FFI_ERR_CH_JOB_ORIGIN);
+	// what the group refuses of a prebuilt job
+	pj.ntime_start = 1500000000;
+	CHECK_EQ(sv2_ffi_group_channel_prebuilt_job(old, &pj, &id), SV2_FFI_ERR_CH_NTIME_START);
+	pj.ntime_start = 1600000000;
+	pj.coinbase_tx_prefix = bytes(long_bytes, 8);
+	CHECK_EQ(sv2_ffi_group_channel_prebuilt_job(old, &pj, &id), SV2_FFI_ERR_CH_COINBASE);
+	pj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	CHECK_EQ(sv2_ffi_group_channel_prebuilt_job(old, &pj, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_group_channel_prebuilt_job(NULL, &pj, &id), SV2_FFI_ERR_INVALID);
+	sv2_ffi_group_channel_free(old);
+	old = sv2_ffi_group_channel_new(102, 12, false, (const uint8_t *)"pool", 4, &status);
+	CHECK(old != NULL);
+	if (!old) return;
+	CHECK_EQ(sv2_ffi_group_channel_prebuilt_job(old, &pj, &id), SV2_FFI_ERR_CH_CHAIN_TIP);
+	// more channel ids than the caller has room for
+	CHECK_EQ(sv2_ffi_group_channel_add_channel_id(old, 1, 12), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_group_channel_add_channel_id(old, 2, 12), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_group_channel_add_channel_id(old, 3, 12), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_group_channel_channel_ids(old, ids, 1, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(needed, 3);
+
+	// a new tip with no future job: the tip is taken, and nothing is active
+	snp.template_id = 9;
+	snp.ntime_start = 1700000600;
+	snp.prev_hash[1] = 1;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, snp.prev_hash), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_on_set_new_prev_hash(ext, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_on_set_new_prev_hash(std, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_group_channel_on_set_new_prev_hash(grp, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_chain_tip(ext, &ct), SV2_FFI_OK);
+	CHECK_EQ(ct.ntime_start, 1700000600);
+	CHECK_EQ(sv2_ffi_extended_channel_active_job(ext, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_standard_channel_active_job(std, &sjob, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_group_channel_active_job(grp, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	// the standard channel's jobs of the tip before are stale ones
+	CHECK_EQ(sv2_ffi_standard_channel_stale_job(std, second, &sjob, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK_EQ(sjob.job_id, second);
+	CHECK_EQ(sv2_ffi_standard_channel_stale_job(std, second, &sjob, NULL, 0, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_standard_channel_stale_job(std, second, NULL, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_stale_job(NULL, second, &sjob, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+
+	// a client's custom job the crate refuses
+	memset(&custom, 0, sizeof(custom));
+	custom.channel_id = 7;
+	custom.request_id = 1;
+	custom.token = bytes("t", 1);
+	custom.version = 0x20000000;
+	memcpy(custom.prev_hash, snp.prev_hash, 32);
+	custom.ntime_start = 1700000600;
+	custom.nbits = 0x1d00ffff;
+	custom.coinbase_tx_version = 2;
+	custom.coinbase_prefix = bytes(long_bytes, 95);
+	custom.coinbase_tx_input_n_sequence = 0xffffffff;
+	custom.coinbase_tx_outputs = bytes(reward_50btc, sizeof(reward_50btc));
+	custom.merkle_path = bytes(NULL, 0);
+	CHECK_EQ(sv2_ffi_extended_channel_on_set_custom_mining_job(ext, &custom, &id), SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	custom.coinbase_prefix = bytes(tpl_prefix, sizeof(tpl_prefix));
+	custom.coinbase_tx_outputs = bytes(reward_50btc, 5);
+	CHECK_EQ(sv2_ffi_extended_channel_on_set_custom_mining_job(ext, &custom, &id), SV2_FFI_ERR_CH_COINBASE);
+
+	// a new prefix the allocator has none of, and an upstream part too long
+	full = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed);
+	CHECK(full != NULL);
+	if (!full) return;
+	o.channel_id = 30;
+	jdc = sv2_ffi_extended_channel_new(full, &o, &status);
+	CHECK(jdc != NULL);
+	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, full), SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(std, full), SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_set_extranonce_prefix(NULL, a), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_extranonce_prefix(std, long_bytes, 40), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_extranonce_prefix(std, NULL, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_set_upstream_extranonce_prefix(NULL, NULL, 0), SV2_FFI_ERR_INVALID);
+	sv2_ffi_extended_channel_free(jdc);
+	sv2_ffi_extranonce_allocator_free(full);
+
+	// the standard channel's getters, without what they need
+	CHECK_EQ(sv2_ffi_standard_channel_user_identity(std, (uint8_t *)code, 2), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_standard_channel_user_identity(NULL, (uint8_t *)code, 6), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_chain_tip(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_chain_tip(NULL, &ct), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_shares_per_minute(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_shares_per_minute(NULL, &f), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_nominal_hashrate(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_nominal_hashrate(NULL, &f), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_set_nominal_hashrate(NULL, 1.0f), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_set_stable_hashrate(NULL, true), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_stable_hashrate(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_requested_max_target(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_requested_max_target(NULL, hash), SV2_FFI_ERR_INVALID);
+
+	sv2_ffi_group_channel_free(old);
+	sv2_ffi_group_channel_free(grp);
+	sv2_ffi_extended_channel_free(ext);
+	sv2_ffi_standard_channel_free(std);
+	sv2_ffi_extranonce_allocator_free(a);
+}
+
+// A job factory, for what a Job Declaration Client builds with it.
+static void test_job_factory(void) {
+	struct Sv2FfiJobFactory *f = sv2_ffi_job_factory_new(true, (const uint8_t *)"pool", 4, (const uint8_t *)"miner", 5);
+	struct Sv2FfiJobFactory *bare = sv2_ffi_job_factory_new(false, NULL, 0, NULL, 0);
+	uint8_t buf[512], prefix[256], suffix[256], long_bytes[130], tip[32] = {0x31};
+	uint32_t plen = 99, slen = 99, needed = 99;
+	Sv2FfiNewTemplate t;
+	Sv2FfiSetCustomMiningJob job;
+	int n;
+
+	CHECK(f != NULL && bare != NULL);
+	if (!f || !bare) return;
+	memset(long_bytes, 'x', sizeof(long_bytes));
+	CHECK(sv2_ffi_job_factory_new(true, (const uint8_t *)"\xff", 1, NULL, 0) == NULL);
+	CHECK(sv2_ffi_job_factory_new(true, NULL, 0, (const uint8_t *)"\xff", 1) == NULL);
+	CHECK(sv2_ffi_job_factory_new(true, NULL, 4, NULL, 0) == NULL);
+
+	// the tag as it is pushed: one opcode, then Sv2/pool/miner/
+	n = sv2_ffi_job_factory_pool_miner_tag(f, buf, sizeof(buf));
+	CHECK_EQ(n, 1 + 15);
+	CHECK(buf[0] == 15 && memcmp(buf + 1, "Sv2/pool/miner/", 15) == 0);
+	CHECK_EQ(sv2_ffi_job_factory_pool_miner_tag_size(f), 16);
+	CHECK_EQ(sv2_ffi_job_factory_pool_miner_tag(bare, buf, sizeof(buf)), 1 + 6);
+	CHECK(memcmp(buf + 1, "Sv2///", 6) == 0);
+	CHECK_EQ(sv2_ffi_job_factory_pool_miner_tag(f, buf, 4), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_job_factory_pool_miner_tag(f, NULL, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_job_factory_pool_miner_tag(NULL, buf, sizeof(buf)), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_job_factory_pool_miner_tag_size(NULL), SV2_FFI_ERR_INVALID);
+	// the scriptSig: the template's prefix, the tag push, the extranonce push
+	CHECK_EQ(sv2_ffi_job_factory_script_sig_size(f, 2, 12), 2 + 16 + 1 + 12);
+	CHECK_EQ(sv2_ffi_job_factory_script_sig_size(NULL, 2, 12), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_job_factory_fits_script_sig_budget(f, 12), 1);
+	CHECK_EQ(sv2_ffi_job_factory_fits_script_sig_budget(f, 90), 0);
+	CHECK_EQ(sv2_ffi_job_factory_fits_script_sig_budget(NULL, 12), SV2_FFI_ERR_INVALID);
+	{
+		// tags too long for one push
+		struct Sv2FfiJobFactory *big = sv2_ffi_job_factory_new(true, long_bytes, 80, NULL, 0);
+
+		CHECK(big != NULL);
+		CHECK_EQ(sv2_ffi_job_factory_pool_miner_tag(big, buf, sizeof(buf)), SV2_FFI_ERR_CH_COINBASE);
+		sv2_ffi_job_factory_free(big);
+	}
+
+	// the coinbase around the extranonce, for DeclareMiningJob
+	a_template(&t, 1, true);
+	CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(f, &t, reward_50btc, sizeof(reward_50btc), 12, prefix,
+	                                                               sizeof(prefix), &plen, suffix, sizeof(suffix), &slen),
+	         SV2_FFI_OK);
+	CHECK(plen > 0 && slen > 0);
+	// the prefix ends where the extranonce starts: after its push opcode
+	CHECK_EQ(prefix[plen - 1], 12);
+	CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(f, &t, reward_50btc, sizeof(reward_50btc), 12, prefix, 4,
+	                                                               &plen, suffix, sizeof(suffix), &slen),
+	         SV2_FFI_ERR_OVERFLOW);
+	CHECK(plen > 4);
+	t.coinbase_tx_value_remaining = 1;
+	CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(f, &t, reward_50btc, sizeof(reward_50btc), 12, prefix,
+	                                                               sizeof(prefix), &plen, suffix, sizeof(suffix), &slen),
+	         SV2_FFI_ERR_CH_COINBASE);
+	CHECK(plen == 0 && slen == 0);
+	a_template(&t, 1, true);
+	CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(f, &t, reward_50btc, 5, 12, prefix, sizeof(prefix), &plen,
+	                                                               suffix, sizeof(suffix), &slen),
+	         SV2_FFI_ERR_CH_COINBASE);
+	// an extranonce the scriptSig has no room for
+	CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(f, &t, reward_50btc, sizeof(reward_50btc), 90, prefix,
+	                                                               sizeof(prefix), &plen, suffix, sizeof(suffix), &slen),
+	         SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK_EQ(sv2_ffi_job_factory_script_sig_size(f, UINT32_MAX, UINT32_MAX), SV2_FFI_ERR_OVERFLOW);
+	{
+		// tags that fit the scriptSig and not one push
+		struct Sv2FfiJobFactory *wide = sv2_ffi_job_factory_new(true, long_bytes, 70, NULL, 0);
+
+		CHECK(wide != NULL);
+		CHECK_EQ(sv2_ffi_job_factory_new_custom_job(wide, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, &t,
+		                                            reward_50btc, sizeof(reward_50btc), 12, &job, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_CH_COINBASE);
+		CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(wide, &t, reward_50btc, sizeof(reward_50btc), 12,
+		                                                               prefix, sizeof(prefix), &plen, suffix,
+		                                                               sizeof(suffix), &slen),
+		         SV2_FFI_ERR_CH_COINBASE);
+		sv2_ffi_job_factory_free(wide);
+	}
+	CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(NULL, &t, reward_50btc, sizeof(reward_50btc), 12, prefix,
+	                                                               sizeof(prefix), &plen, suffix, sizeof(suffix), &slen),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(f, NULL, reward_50btc, sizeof(reward_50btc), 12, prefix,
+	                                                               sizeof(prefix), &plen, suffix, sizeof(suffix), &slen),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(f, &t, reward_50btc, sizeof(reward_50btc), 12, prefix,
+	                                                               sizeof(prefix), NULL, suffix, sizeof(suffix), &slen),
+	         SV2_FFI_ERR_INVALID);
+
+	// the SetCustomMiningJob for the template under a chain tip
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, &t,
+	                                            reward_50btc, sizeof(reward_50btc), 12, &job, buf, sizeof(buf), &needed),
+	         SV2_FFI_OK);
+	CHECK(job.channel_id == 7 && job.request_id == 3 && job.ntime_start == 1700000000 && job.nbits == 0x1d00ffff);
+	CHECK(str_eq(job.token, "tok") && memcmp(job.prev_hash, tip, 32) == 0);
+	// the template's prefix, the tag push, and the opcode for the extranonce
+	CHECK_EQ(job.coinbase_prefix.len, sizeof(tpl_prefix) + 16 + 1);
+	CHECK(memcmp(job.coinbase_prefix.data, tpl_prefix, sizeof(tpl_prefix)) == 0);
+	CHECK_EQ(job.coinbase_prefix.data[job.coinbase_prefix.len - 1], 12);
+	// the reward output first, then the template's: two outputs
+	CHECK_EQ(job.coinbase_tx_outputs.data[0], 2);
+	CHECK_EQ(needed, job.token.len + job.coinbase_prefix.len + job.coinbase_tx_outputs.len);
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, &t,
+	                                            reward_50btc, sizeof(reward_50btc), 12, &job, buf, 4, &needed),
+	         SV2_FFI_ERR_OVERFLOW);
+	CHECK(needed > 4);
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, &t,
+	                                            reward_50btc, sizeof(reward_50btc), 90, &job, buf, sizeof(buf), &needed),
+	         SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	t.coinbase_tx_value_remaining = 1;
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, &t,
+	                                            reward_50btc, sizeof(reward_50btc), 12, &job, buf, sizeof(buf), &needed),
+	         SV2_FFI_ERR_CH_COINBASE);
+	a_template(&t, 1, true);
+	// a token longer than its field
+	{
+		uint8_t token[256] = {0};
+
+		CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, token, sizeof(token), tip, 0x1d00ffff, 1700000000, &t,
+		                                            reward_50btc, sizeof(reward_50btc), 12, &job, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_INVALID);
+	}
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(NULL, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, &t,
+	                                            reward_50btc, sizeof(reward_50btc), 12, &job, buf, sizeof(buf), &needed),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, (const uint8_t *)"tok", 3, NULL, 0x1d00ffff, 1700000000, &t,
+	                                            reward_50btc, sizeof(reward_50btc), 12, &job, buf, sizeof(buf), &needed),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, NULL,
+	                                            reward_50btc, sizeof(reward_50btc), 12, &job, buf, sizeof(buf), &needed),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_job_factory_new_custom_job(f, 7, 3, (const uint8_t *)"tok", 3, tip, 0x1d00ffff, 1700000000, &t,
+	                                            reward_50btc, sizeof(reward_50btc), 12, NULL, buf, sizeof(buf), &needed),
+	         SV2_FFI_ERR_INVALID);
+	sv2_ffi_job_factory_free(f);
+	sv2_ffi_job_factory_free(bare);
+	sv2_ffi_job_factory_free(NULL);
+}
+
+// What the client channels refuse, what their share accounting can be
+// asked, and a client channel whose prefix comes from an allocator.
+static void test_client_refusals(void) {
+	static const uint8_t prefix[4] = {0xaa, 0xbb, 0x00, 0x01};
+	static const uint8_t upstream[3] = {1, 2, 3};
+	static const uint8_t local[2] = {0xaa, 0xbb};
+	uint8_t easy[32], buf[512], long_bytes[130], tip[32] = {0x41}, tip2[32] = {0x42}, hash[32], pfx[32];
+	uint8_t extranonce[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+	char code[64];
+	struct Sv2FfiClientExtendedChannel *ext, *jd, *sub;
+	struct Sv2FfiClientStandardChannel *std, *sub_std;
+	struct Sv2FfiExtranonceAllocator *up, *full;
+	Sv2FfiClientChannelOpen o;
+	Sv2FfiNewExtendedMiningJob mj;
+	Sv2FfiNewMiningJob nmj;
+	Sv2FfiSetNewPrevHashMining snp;
+	Sv2FfiSubmitSharesExtended share;
+	Sv2FfiSetCustomMiningJob custom;
+	Sv2FfiSetCustomMiningJobSuccess success;
+	Sv2FfiClientExtendedJob job;
+	Sv2FfiClientStandardJob sjob;
+	Sv2FfiBytes unknown = sv2_ffi_error_code(SV2_FFI_ERROR_CODE_UNKNOWN);
+	uint32_t id = 99, n = 99, needed = 99, ids[4], total = 0, i;
+	int32_t status = 99, r;
+	float f = 0;
+
+	memset(easy, 0xff, sizeof(easy));
+	memset(long_bytes, 'x', sizeof(long_bytes));
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 7;
+	o.user_identity = bytes("worker", 6);
+	o.nominal_hash_rate = 1.0e6f;
+	o.target = easy;
+	o.extranonce_prefix = bytes(prefix, sizeof(prefix));
+	o.extranonce_size = 8;
+	ext = sv2_ffi_client_extended_channel_new(&o, &status);
+	jd = sv2_ffi_client_extended_channel_new(&o, &status);
+	o.channel_id = 9;
+	std = sv2_ffi_client_standard_channel_new(&o, &status);
+	CHECK(ext != NULL && jd != NULL && std != NULL);
+	if (!ext || !jd || !std) return;
+
+	CHECK_EQ(sv2_ffi_client_extended_channel_id(ext, &id), SV2_FFI_OK);
+	CHECK_EQ(id, 7);
+	CHECK_EQ(sv2_ffi_client_standard_channel_id(std, &id), SV2_FFI_OK);
+	CHECK_EQ(id, 9);
+	CHECK_EQ(sv2_ffi_client_extended_channel_id(NULL, &id), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_id(ext, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_id(NULL, &id), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_id(std, NULL), SV2_FFI_ERR_INVALID);
+
+	// a job, its tip, and a share on it
+	memset(&mj, 0, sizeof(mj));
+	mj.channel_id = 7;
+	mj.job_id = 1;
+	mj.version = 0x20000000;
+	mj.merkle_path = bytes(NULL, 0);
+	mj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	mj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_new_extended_mining_job(ext, &mj), SV2_FFI_OK);
+	memset(&snp, 0, sizeof(snp));
+	snp.channel_id = 7;
+	snp.job_id = 1;
+	memcpy(snp.prev_hash, tip, 32);
+	snp.ntime_start = 1700000000;
+	snp.nbits = 0x207fffff;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_new_prev_hash(ext, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_active_job(ext, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK(job.job_id == 1 && job.channel_id == 7);
+	memset(&share, 0, sizeof(share));
+	share.channel_id = 7;
+	share.sequence_number = 1;
+	share.job_id = 1;
+	share.nonce = 1;
+	share.ntime = 1700000001;
+	share.version = 0x20000000;
+	share.extranonce = bytes(extranonce, sizeof(extranonce));
+	r = sv2_ffi_client_extended_channel_validate_share(ext, &share, hash);
+	CHECK(r == SV2_FFI_SHARE_VALID || r == SV2_FFI_SHARE_BLOCK);
+	// a share it validated is one it has seen, acknowledged or not
+	CHECK_EQ(sv2_ffi_client_extended_channel_is_share_seen(ext, hash), 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_is_share_seen(ext, easy), 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_is_share_seen(ext, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_is_share_seen(NULL, hash), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_is_share_seen(std, hash), 0);
+	CHECK_EQ(sv2_ffi_client_standard_channel_is_share_seen(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_is_share_seen(NULL, hash), SV2_FFI_ERR_INVALID);
+
+	// rejections by code; a code the crate has no name for is "unknown"
+	CHECK(str_eq(unknown, "unknown"));
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_share_rejection(ext, (const uint8_t *)"stale-share", 11), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_share_rejection(ext, (const uint8_t *)"weird-code", 10), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares_error_count(ext, (const uint8_t *)"stale-share", 11, &n),
+	         SV2_FFI_OK);
+	CHECK_EQ(n, 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares_error_count(ext, (const uint8_t *)"weird-code", 10, &n),
+	         SV2_FFI_OK);
+	CHECK_EQ(n, 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares_error_count(ext, unknown.data, unknown.len, &n), SV2_FFI_OK);
+	CHECK_EQ(n, 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares_error_count(ext, (const uint8_t *)"\xff", 1, &n),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares_error_count(ext, NULL, 4, &n), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares_error_count(ext, unknown.data, unknown.len, NULL),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares_error_count(NULL, unknown.data, unknown.len, &n),
+	         SV2_FFI_ERR_INVALID);
+	for (i = 0; i < 2; i++) {
+		r = sv2_ffi_client_extended_channel_rejected_shares(ext, i, (uint8_t *)code, sizeof(code), &n);
+		CHECK(r == 11 || r == 7);
+		CHECK_EQ(n, 1);
+		total += n;
+	}
+	CHECK_EQ(total, 2);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares(ext, 0, (uint8_t *)code, 3, &n), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares(ext, 2, (uint8_t *)code, sizeof(code), &n), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares(ext, 0, (uint8_t *)code, sizeof(code), NULL),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_rejected_shares(NULL, 0, (uint8_t *)code, sizeof(code), &n),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_on_share_rejection(std, (const uint8_t *)"stale-share", 11), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_rejected_shares(std, 0, (uint8_t *)code, sizeof(code), &n), 11);
+	CHECK(memcmp(code, "stale-share", 11) == 0 && n == 1);
+	CHECK_EQ(sv2_ffi_client_standard_channel_rejected_shares(std, 0, (uint8_t *)code, 3, &n), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_client_standard_channel_rejected_shares(std, 1, (uint8_t *)code, sizeof(code), &n), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_rejected_shares(NULL, 0, (uint8_t *)code, sizeof(code), &n),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_rejected_shares_error_count(std, (const uint8_t *)"stale-share", 11, &n),
+	         SV2_FFI_OK);
+	CHECK_EQ(n, 1);
+	CHECK_EQ(sv2_ffi_client_standard_channel_rejected_shares_error_count(std, (const uint8_t *)"\xff", 1, &n),
+	         SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_rejected_shares_error_count(std, NULL, 4, &n), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_rejected_shares_error_count(NULL, unknown.data, unknown.len, &n),
+	         SV2_FFI_ERR_INVALID);
+
+	// more past and stale jobs than the caller has room for
+	mj.job_id = 2;
+	mj.has_ntime_start = true;
+	mj.ntime_start = 1700000005;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_new_extended_mining_job(ext, &mj), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_job_ids(ext, ids, 0, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(needed, 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_job_ids(ext, ids, 4, NULL), SV2_FFI_OK);
+	CHECK_EQ(ids[0], 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_job_ids(NULL, ids, 4, &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_job_ids(ext, NULL, 4, &needed), SV2_FFI_ERR_INVALID);
+	mj.job_id = 3;
+	mj.has_ntime_start = false;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_new_extended_mining_job(ext, &mj), SV2_FFI_OK);
+	snp.job_id = 3;
+	memcpy(snp.prev_hash, tip2, 32);
+	snp.ntime_start = 1700000600;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_new_prev_hash(ext, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_stale_job_ids(ext, ids, 1, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(needed, 2);
+	CHECK_EQ(sv2_ffi_client_extended_channel_stale_job_ids(NULL, ids, 4, &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_stale_job_ids(ext, NULL, 4, &needed), SV2_FFI_ERR_INVALID);
+
+	// an accepted custom job the channel refuses
+	memset(&custom, 0, sizeof(custom));
+	custom.channel_id = 7;
+	custom.request_id = 1;
+	custom.token = bytes("t", 1);
+	custom.version = 0x20000000;
+	memcpy(custom.prev_hash, tip, 32);
+	custom.ntime_start = 1700000000;
+	custom.nbits = 0x1d00ffff;
+	custom.coinbase_tx_version = 2;
+	custom.coinbase_prefix = bytes(tpl_prefix, sizeof(tpl_prefix));
+	custom.coinbase_tx_input_n_sequence = 0xffffffff;
+	custom.coinbase_tx_outputs = bytes(reward_50btc, sizeof(reward_50btc));
+	custom.merkle_path = bytes(NULL, 0);
+	success.channel_id = 7;
+	success.request_id = 1;
+	success.job_id = 77;
+	// no chain tip yet
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(jd, &custom, &success),
+	         SV2_FFI_ERR_CH_CHAIN_TIP);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_chain_tip(jd, tip, 0x1d00ffff, 1700000000), SV2_FFI_OK);
+	// another channel's, another request's, another tip's
+	success.channel_id = 8;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(jd, &custom, &success), SV2_FFI_ERR_CH_OTHER);
+	success.channel_id = 7;
+	success.request_id = 2;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(jd, &custom, &success), SV2_FFI_ERR_CH_OTHER);
+	success.request_id = 1;
+	custom.ntime_start = 1700000001;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(jd, &custom, &success), SV2_FFI_ERR_CH_OTHER);
+	custom.ntime_start = 1700000000;
+	// a coinbase_prefix that leaves the scriptSig no room, and outputs
+	// that are not outputs
+	custom.coinbase_prefix = bytes(long_bytes, 95);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(jd, &custom, &success),
+	         SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	custom.coinbase_prefix = bytes(tpl_prefix, sizeof(tpl_prefix));
+	custom.coinbase_tx_outputs = bytes(reward_50btc, 5);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(jd, &custom, &success),
+	         SV2_FFI_ERR_CH_COINBASE);
+	CHECK_EQ(sv2_ffi_client_extended_channel_active_job(jd, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+
+	// the standard channel's getters, without what they need
+	CHECK_EQ(sv2_ffi_client_standard_channel_user_identity(std, (uint8_t *)code, 2), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_client_standard_channel_user_identity(NULL, (uint8_t *)code, 6), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_upstream_prefix_len(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_nominal_hashrate(std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_nominal_hashrate(NULL, &f), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_upstream_extranonce_prefix(std, long_bytes, 40),
+	         SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_upstream_extranonce_prefix(std, NULL, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_upstream_extranonce_prefix(NULL, prefix, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_jobs_count(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_jobs_count(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_stale_jobs_count(NULL), SV2_FFI_ERR_INVALID);
+	memset(&nmj, 0, sizeof(nmj));
+	nmj.channel_id = 9;
+	nmj.job_id = 1;
+	nmj.version = 0x20000000;
+	CHECK_EQ(sv2_ffi_client_standard_channel_on_new_mining_job(std, &nmj), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job(std, 1, &sjob), SV2_FFI_OK);
+	CHECK(sjob.job_id == 1 && sjob.channel_id == 9);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job_ids(std, ids, 0, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(needed, 1);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job_ids(NULL, ids, 4, &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job_ids(std, NULL, 4, &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_job_ids(std, ids, 4, &needed), SV2_FFI_OK);
+	CHECK_EQ(needed, 0);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_job_ids(NULL, ids, 4, &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_stale_job_ids(std, ids, 4, &needed), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_stale_job_ids(NULL, ids, 4, &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_job(std, 1, &sjob), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_job(std, 1, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_job(NULL, 1, &sjob), SV2_FFI_ERR_INVALID);
+
+	// a proxy's client channel, with a prefix its own allocator makes under
+	// the one its upstream gave
+	up = sv2_ffi_extranonce_allocator_new_from_upstream_prefix(upstream, sizeof(upstream), local, sizeof(local), 16, 1024, 1,
+	                                                           seed);
+	CHECK(up != NULL);
+	if (!up) return;
+	o.channel_id = 11;
+	sub = sv2_ffi_client_extended_channel_new_with_allocator(up, &o, &status);
+	CHECK(sub != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+	if (!sub) return;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_allocated_count(up, &n), SV2_FFI_OK);
+	CHECK_EQ(n, 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_extranonce_prefix(sub, pfx, sizeof(pfx)), 8);
+	CHECK(memcmp(pfx, upstream, 3) == 0 && memcmp(pfx + 3, local, 2) == 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_upstream_prefix_len(sub), 3);
+	// a prefix given as bytes is its upstream's whole
+	CHECK_EQ(sv2_ffi_client_extended_channel_upstream_prefix_len(ext), 4);
+	// a new upstream part keeps what the allocator added
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_upstream_extranonce_prefix(sub, long_bytes, 5), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_extranonce_prefix(sub, buf, sizeof(buf)), 10);
+	CHECK(memcmp(buf, long_bytes, 5) == 0 && memcmp(buf + 5, pfx + 3, 5) == 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_upstream_prefix_len(sub), 5);
+	// another prefix from the allocator
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(sub, up), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_extranonce_prefix(sub, buf, sizeof(buf)), 8);
+	CHECK(memcmp(buf, pfx, 8) != 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(sub, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(NULL, up), SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_client_extended_channel_new_with_allocator(NULL, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_client_extended_channel_new_with_allocator(up, NULL, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	// more rollable bytes than the allocator leaves
+	o.extranonce_size = 20;
+	CHECK(sv2_ffi_client_extended_channel_new_with_allocator(up, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	o.extranonce_size = 8;
+	sub_std = sv2_ffi_client_standard_channel_new_with_allocator(up, &o, &status);
+	CHECK(sub_std != NULL);
+	if (!sub_std) return;
+	CHECK_EQ(sv2_ffi_client_standard_channel_extranonce_prefix(sub_std, pfx, sizeof(pfx)), 16);
+	CHECK_EQ(sv2_ffi_client_standard_channel_upstream_prefix_len(sub_std), 3);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(sub_std, up), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_extranonce_prefix(sub_std, buf, sizeof(buf)), 16);
+	CHECK(memcmp(buf, pfx, 16) != 0);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(sub_std, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(NULL, up), SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_client_standard_channel_new_with_allocator(NULL, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	CHECK(sv2_ffi_client_standard_channel_new_with_allocator(up, NULL, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_INVALID);
+	{
+		// a request the channel refuses has used a prefix all the same
+		uint8_t zero[32] = {0};
+		uint32_t before = 0, after = 0;
+
+		CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(up, &before), SV2_FFI_OK);
+		o.target = zero;
+		CHECK(sv2_ffi_client_extended_channel_new_with_allocator(up, &o, &status) == NULL);
+		CHECK_EQ(status, SV2_FFI_ERR_CH_TARGET);
+		CHECK(sv2_ffi_client_standard_channel_new_with_allocator(up, &o, &status) == NULL);
+		CHECK_EQ(status, SV2_FFI_ERR_CH_TARGET);
+		o.target = easy;
+		CHECK_EQ(sv2_ffi_extranonce_allocator_reserved_count(up, &after), SV2_FFI_OK);
+		CHECK_EQ(after, before + 2);
+	}
+	// an allocator with nothing left
+	full = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1, 0, seed);
+	CHECK(full != NULL);
+	if (!full) return;
+	jd = (sv2_ffi_client_extended_channel_free(jd), sv2_ffi_client_extended_channel_new_with_allocator(full, &o, &status));
+	CHECK(jd != NULL);
+	CHECK(sv2_ffi_client_extended_channel_new_with_allocator(full, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
+	CHECK(sv2_ffi_client_standard_channel_new_with_allocator(full, &o, &status) == NULL);
+	CHECK_EQ(status, SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(sub, full), SV2_FFI_ERR_CH_CAPACITY);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(sub_std, full), SV2_FFI_ERR_CH_CAPACITY);
+
+	sv2_ffi_client_extended_channel_free(sub);
+	sv2_ffi_client_standard_channel_free(sub_std);
+	sv2_ffi_client_extended_channel_free(jd);
+	sv2_ffi_client_extended_channel_free(ext);
+	sv2_ffi_client_standard_channel_free(std);
+	sv2_ffi_extranonce_allocator_free(full);
+	sv2_ffi_extranonce_allocator_free(up);
+}
+
+// The rest of what the utilities and the protocol helpers refuse or hand
+// out.
+static void test_utility_refusals(void) {
+	static const uint8_t upstream[3] = {1, 2, 3};
+	static const uint8_t local[2] = {0xaa, 0xbb};
+	uint8_t easy[32], target[32], out[40], p[8] = {0}, q[8] = {0}, long_bytes[40] = {0};
+	char name[64];
+	Sv2FfiTxOut outs[2];
+	struct Sv2FfiExtranonceAllocator *a;
+	struct Sv2FfiVardiff *v;
+	uint32_t n = 99, plen = 99, qlen = 99;
+	double rate = 0;
+	float f = 0;
+
+	memset(easy, 0xff, sizeof(easy));
+	CHECK_EQ(SV2_FFI_CERTIFICATE_VERSION, 0);
+
+	// coinbase outputs, each with its value and its script
+	memset(outs, 0, sizeof(outs));
+	CHECK_EQ(sv2_ffi_deserialize_outputs(reward_50btc, sizeof(reward_50btc), outs, 2, &n), SV2_FFI_OK);
+	CHECK_EQ(n, 1);
+	CHECK(outs[0].value == 5000000000ull && outs[0].script_pubkey.len == 22);
+	CHECK(outs[0].script_pubkey.data == reward_50btc + 10);
+	n = 99;
+	CHECK_EQ(sv2_ffi_deserialize_outputs(reward_50btc, sizeof(reward_50btc), outs, 0, &n), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(n, 1);
+	CHECK_EQ(sv2_ffi_deserialize_outputs(reward_50btc, 5, outs, 2, &n), SV2_FFI_ERR_CH_COINBASE);
+	CHECK_EQ(n, 0);
+	memset(outs, 0, sizeof(outs));
+	CHECK_EQ(sv2_ffi_deserialize_template_outputs(tpl_outputs, sizeof(tpl_outputs), 1, outs, 2), SV2_FFI_OK);
+	CHECK(outs[0].value == 0 && outs[0].script_pubkey.len == 38);
+	CHECK(outs[0].script_pubkey.data == tpl_outputs + 9);
+	CHECK_EQ(sv2_ffi_deserialize_template_outputs(tpl_outputs, sizeof(tpl_outputs), 1, outs, 0), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_deserialize_template_outputs(tpl_outputs, sizeof(tpl_outputs), 2, outs, 2), SV2_FFI_ERR_CH_COINBASE);
+
+	// a prefix too short to be a coinbase's
+	CHECK_EQ(sv2_ffi_try_strip_bip141(p, 4, q, 4, out, sizeof(out), &plen, out, sizeof(out), &qlen),
+	         SV2_FFI_ERR_CH_COINBASE);
+	CHECK(plen == 0 && qlen == 0);
+
+	// hashrates and share rates that are no number
+	CHECK_EQ(sv2_ffi_hash_rate_to_target(NAN, 6.0, target), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	CHECK_EQ(sv2_ffi_hash_rate_to_target(INFINITY, 6.0, target), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	CHECK_EQ(sv2_ffi_hash_rate_to_target(1.0e12, INFINITY, target), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	CHECK_EQ(sv2_ffi_hash_rate_to_target(1.0e12, NAN, target), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	// the highest target there is has no hashrate
+	CHECK_EQ(sv2_ffi_hash_rate_from_target(easy, 6.0, &rate), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	CHECK_EQ(sv2_ffi_hash_rate_to_target(1.0e12, 6.0, target), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_hash_rate_from_target(target, NAN, &rate), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	{
+		// two outputs: the second starts where the first ends
+		static const uint8_t two[] = {2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x51, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0x51, 0x52};
+
+		memset(outs, 0, sizeof(outs));
+		CHECK_EQ(sv2_ffi_deserialize_outputs(two, sizeof(two), outs, 2, &n), SV2_FFI_OK);
+		CHECK_EQ(n, 2);
+		CHECK(outs[0].value == 1 && outs[0].script_pubkey.len == 1 && outs[0].script_pubkey.data == two + 10);
+		CHECK(outs[1].value == 2 && outs[1].script_pubkey.len == 2 && outs[1].script_pubkey.data == two + 20);
+		memset(outs, 0, sizeof(outs));
+		CHECK_EQ(sv2_ffi_deserialize_template_outputs(two + 1, sizeof(two) - 1, 2, outs, 2), SV2_FFI_OK);
+		CHECK(outs[1].value == 2 && outs[1].script_pubkey.data == two + 20);
+		CHECK_EQ(sv2_ffi_deserialize_outputs(two, sizeof(two), outs, 1, &n), SV2_FFI_ERR_OVERFLOW);
+		CHECK_EQ(n, 2);
+	}
+
+	// an allocator whose parts do not fit its extranonce
+	CHECK(sv2_ffi_extranonce_allocator_new_from_upstream_prefix(long_bytes, 30, local, 2, 16, 1024, 1, seed) == NULL);
+	a = sv2_ffi_extranonce_allocator_new_from_upstream_prefix(upstream, sizeof(upstream), local, sizeof(local), 16, 1024, 1,
+	                                                          seed);
+	CHECK(a != NULL);
+	if (!a) return;
+	CHECK_EQ(sv2_ffi_extranonce_allocator_upstream_prefix(a, out, 1), SV2_FFI_ERR_OVERFLOW);
+	sv2_ffi_extranonce_allocator_free(a);
+
+	// the floor of a vardiff state can be moved
+	v = sv2_ffi_vardiff_new(100.0f);
+	CHECK(v != NULL);
+	if (!v) return;
+	CHECK_EQ(sv2_ffi_vardiff_set_min_allowed_hashrate(v, 5.0f), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_vardiff_min_allowed_hashrate(v, &f), SV2_FFI_OK);
+	CHECK(f == 5.0f);
+	CHECK_EQ(sv2_ffi_vardiff_set_min_allowed_hashrate(NULL, 5.0f), SV2_FFI_ERR_INVALID);
+	// a floor that is none is stored as given
+	CHECK_EQ(sv2_ffi_vardiff_set_min_allowed_hashrate(v, 0.0f), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_vardiff_min_allowed_hashrate(v, &f), SV2_FFI_OK);
+	CHECK(f == 0.0f);
+	CHECK_EQ(sv2_ffi_vardiff_set_min_allowed_hashrate(v, NAN), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_vardiff_min_allowed_hashrate(v, &f), SV2_FFI_OK);
+	CHECK(isnan(f));
+	sv2_ffi_vardiff_free(v);
+
+	// the flags of a job declaration SetupConnection: bit 0 of one side
+	// needs bit 0 of the other
+	CHECK(sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_JOB_DECLARATION, 0, 0));
+	CHECK(sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_JOB_DECLARATION, 1, 1));
+	CHECK(sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_JOB_DECLARATION, 0, 1));
+	CHECK(!sv2_ffi_setup_connection_check_flags(SV2_FFI_PROTOCOL_JOB_DECLARATION, 1, 0));
+	// a type with no name
+	CHECK_EQ(sv2_ffi_message_type_name(0xee, (uint8_t *)name, sizeof(name)), 15);
+	CHECK(memcmp(name, "Unknown Message", 15) == 0);
+}
+
+// A block on a job the crate built from a template, whose coinbase has
+// the BIP141 data; and what the server channels refuse of the calls that
+// had no refusal driven.
+static void test_block_on_template_job(void) {
+	static const uint8_t local[2] = {0xaa, 0xbb};
+	uint8_t easy[32], mid[32], zero[32] = {0}, tip[32] = {0x51}, hash[32], buf[1024], coinbase[1024], p[512], q[512];
+	uint8_t extranonce[8] = {1, 2, 3, 4, 5, 6, 7, 8}, long_bytes[130];
+	struct Sv2FfiExtranonceAllocator *a, *narrow, *wide;
+	struct Sv2FfiExtendedChannel *ext, *tagged;
+	struct Sv2FfiStandardChannel *std;
+	struct Sv2FfiGroupChannel *grp;
+	Sv2FfiChannelOpen o;
+	Sv2FfiNewTemplate t;
+	Sv2FfiSetNewPrevHashTemplate snp;
+	Sv2FfiServerExtendedJob job;
+	Sv2FfiSubmitSharesExtended share;
+	Sv2FfiPrebuiltJob pj;
+	uint32_t needed = 99, coinbase_len = 99, plen = 99, qlen = 99, id = 99, nonce;
+	int32_t status = 99, r = 0;
+
+	memset(easy, 0xff, sizeof(easy));
+	memset(mid, 0xff, sizeof(mid));
+	mid[31] = 0;
+	memset(long_bytes, 'x', sizeof(long_bytes));
+	a = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 12, 1024, 0, seed);
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 7;
+	o.user_identity = bytes("worker", 6);
+	o.nominal_hash_rate = 1.0e6f;
+	o.max_target = mid;
+	o.min_extranonce_size = 8;
+	o.share_batch_size = 1;
+	o.expected_shares_per_minute = 8.0f;
+	o.pool_tag = bytes("pool", 4);
+	ext = sv2_ffi_extended_channel_new(a, &o, &status);
+	o.channel_id = 9;
+	std = sv2_ffi_standard_channel_new(a, &o, &status);
+	CHECK(a != NULL && ext != NULL && std != NULL);
+	if (!a || !ext || !std) return;
+
+	// a target above the one the channel was opened with
+	CHECK_EQ(sv2_ffi_extended_channel_set_target(ext, easy), SV2_FFI_ERR_CH_TARGET);
+	CHECK_EQ(sv2_ffi_standard_channel_set_target(std, easy), SV2_FFI_ERR_CH_TARGET);
+	CHECK_EQ(sv2_ffi_extended_channel_set_target(ext, mid), SV2_FFI_OK);
+	// an UpdateChannel the crate refuses
+	CHECK_EQ(sv2_ffi_extended_channel_update(ext, NAN, mid), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	CHECK_EQ(sv2_ffi_extended_channel_update(ext, -1.0f, mid), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	CHECK_EQ(sv2_ffi_extended_channel_update(ext, 1.0e6f, zero), SV2_FFI_ERR_CH_MAX_TARGET);
+	CHECK_EQ(sv2_ffi_standard_channel_update(std, NAN, mid), SV2_FFI_ERR_CH_NOMINAL_HASHRATE);
+	CHECK_EQ(sv2_ffi_standard_channel_update(std, 1.0e6f, zero), SV2_FFI_ERR_CH_MAX_TARGET);
+
+	// a prebuilt job that is to be active needs the chain tip
+	memset(&pj, 0, sizeof(pj));
+	pj.version = 0x20000000;
+	pj.has_ntime_start = true;
+	pj.ntime_start = 1700000000;
+	pj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	pj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	pj.merkle_path = bytes(NULL, 0);
+	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &pj, &id), SV2_FFI_ERR_CH_CHAIN_TIP);
+	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &pj, &id, hash), SV2_FFI_ERR_CH_CHAIN_TIP);
+	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, NULL, &id), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &pj, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(NULL, &pj, &id), SV2_FFI_ERR_INVALID);
+	// a job id the standard channel does not have
+	CHECK_EQ(sv2_ffi_standard_channel_activate_job(std, 77, tip, 0x207fffff, 1700000000), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_standard_channel_activate_job(std, 77, NULL, 0x207fffff, 1700000000), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_activate_job(NULL, 77, tip, 0x207fffff, 1700000000), SV2_FFI_ERR_INVALID);
+
+	// a template's job under a tip any other hash is a block on
+	a_template(&t, 1, true);
+	CHECK_EQ(sv2_ffi_extended_channel_on_new_template(ext, &t, reward_50btc, sizeof(reward_50btc)), SV2_FFI_OK);
+	memset(&snp, 0, sizeof(snp));
+	snp.template_id = 1;
+	memcpy(snp.prev_hash, tip, 32);
+	snp.ntime_start = 1700000000;
+	snp.n_bits = 0x207fffff;
+	memset(snp.target, 0xff, 32);
+	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_on_set_new_prev_hash(ext, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_on_set_new_prev_hash(std, &snp), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_active_job(ext, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	// the template's outputs commit to a witness: the coinbase has the
+	// marker and the flag, and a witness
+	CHECK_EQ(job.coinbase_tx_prefix_with_bip141.len, job.coinbase_tx_prefix_without_bip141.len + 2);
+	CHECK(job.coinbase_tx_suffix_with_bip141.len > job.coinbase_tx_suffix_without_bip141.len);
+	memset(&share, 0, sizeof(share));
+	share.channel_id = 7;
+	share.job_id = job.job_id;
+	share.ntime = 1700000001;
+	share.version = 0x20000000;
+	share.extranonce = bytes(extranonce, sizeof(extranonce));
+	for (nonce = 0; nonce < 400 && r != SV2_FFI_SHARE_BLOCK; nonce++) {
+		share.nonce = nonce;
+		share.sequence_number = nonce + 1;
+		r = sv2_ffi_extended_channel_validate_share(ext, &share, hash, coinbase, sizeof(coinbase), &coinbase_len);
+	}
+	CHECK_EQ(r, SV2_FFI_SHARE_BLOCK);
+	// the block's coinbase is the one with the BIP141 data
+	CHECK_EQ(coinbase_len, job.coinbase_tx_prefix_with_bip141.len + 12 + job.coinbase_tx_suffix_with_bip141.len);
+	CHECK(memcmp(coinbase, job.coinbase_tx_prefix_with_bip141.data, job.coinbase_tx_prefix_with_bip141.len) == 0);
+	CHECK(memcmp(coinbase + coinbase_len - job.coinbase_tx_suffix_with_bip141.len, job.coinbase_tx_suffix_with_bip141.data,
+	             job.coinbase_tx_suffix_with_bip141.len) == 0);
+	// the template it was built from is in the job's record
+	CHECK(job.has_template_id && job.template_id == 1);
+
+	// that coinbase stripped in place
+	memcpy(p, job.coinbase_tx_prefix_with_bip141.data, job.coinbase_tx_prefix_with_bip141.len);
+	memcpy(q, job.coinbase_tx_suffix_with_bip141.data, job.coinbase_tx_suffix_with_bip141.len);
+	CHECK_EQ(sv2_ffi_try_strip_bip141(p, job.coinbase_tx_prefix_with_bip141.len, q, job.coinbase_tx_suffix_with_bip141.len,
+	                                  p, sizeof(p), &plen, q, sizeof(q), &qlen),
+	         1);
+	CHECK(bytes_eq(job.coinbase_tx_prefix_without_bip141, p, plen));
+	CHECK(bytes_eq(job.coinbase_tx_suffix_without_bip141, q, qlen));
+
+	// under a tip: a prebuilt job from before it, and bytes that are no coinbase
+	pj.ntime_start = 1600000000;
+	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &pj, &id), SV2_FFI_ERR_CH_NTIME_START);
+	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &pj, &id, hash), SV2_FFI_ERR_CH_NTIME_START);
+	pj.ntime_start = 1700000000;
+	pj.coinbase_tx_prefix = bytes(long_bytes, 8);
+	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &pj, &id), SV2_FFI_ERR_CH_COINBASE);
+	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &pj, &id, hash), SV2_FFI_ERR_CH_COINBASE);
+	// a past job the channel does not have
+	CHECK_EQ(sv2_ffi_extended_channel_past_job(ext, 77, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_extended_channel_past_job(ext, 77, NULL, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_extended_channel_past_job(NULL, 77, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+
+	// a new prefix whose allocator leaves the miner fewer bytes to roll
+	narrow = sv2_ffi_extranonce_allocator_new(local, sizeof(local), 6, 16, 0, seed);
+	CHECK(narrow != NULL);
+	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(ext, narrow), SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	// a channel whose tag leaves the scriptSig room for 12 bytes of
+	// extranonce and no more
+	o.channel_id = 11;
+	o.pool_tag = bytes(long_bytes, 65);
+	tagged = sv2_ffi_extended_channel_new(a, &o, &status);
+	CHECK(tagged != NULL);
+	// a long local prefix: 20 bytes of it, and the 8 the miner rolls
+	wide = sv2_ffi_extranonce_allocator_new(long_bytes, 20, 32, 16, 0, seed);
+	CHECK(wide != NULL);
+	if (!tagged || !wide || !narrow) return;
+	CHECK_EQ(sv2_ffi_extended_channel_set_extranonce_prefix(tagged, wide), SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+	CHECK_EQ(sv2_ffi_extended_channel_set_upstream_extranonce_prefix(tagged, long_bytes, 10),
+	         SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE);
+
+	// a group for a Job Declaration Client without a pool tag: the tag is
+	// not read
+	grp = sv2_ffi_group_channel_new_for_job_declaration_client(5, 12, true, false, (const uint8_t *)"\xff", 1,
+	                                                           (const uint8_t *)"m", 1, &status);
+	CHECK(grp != NULL);
+	CHECK_EQ(status, SV2_FFI_OK);
+
+	sv2_ffi_group_channel_free(grp);
+	sv2_ffi_extended_channel_free(tagged);
+	sv2_ffi_extended_channel_free(ext);
+	sv2_ffi_standard_channel_free(std);
+	sv2_ffi_extranonce_allocator_free(wide);
+	sv2_ffi_extranonce_allocator_free(narrow);
+	sv2_ffi_extranonce_allocator_free(a);
+}
+
 int main(void) {
 	test_keys();
 	test_certificate();
@@ -2982,6 +4173,11 @@ int main(void) {
 	test_tip_memory();
 	test_seen_shares_bounds();
 	test_template_jobs();
+	test_server_job_refusals();
+	test_job_factory();
+	test_block_on_template_job();
+	test_client_refusals();
+	test_utility_refusals();
 	test_client_job_views();
 	test_utilities();
 	test_protocol();

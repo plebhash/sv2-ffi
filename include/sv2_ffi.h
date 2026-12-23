@@ -63,7 +63,8 @@
 // Success
 #define SV2_FFI_OK 0
 
-// `sv2_ffi_noise_try_decode()`: more input is needed
+// `sv2_ffi_noise_try_decode()` and `sv2_ffi_plain_try_decode()`: more
+// input is needed
 #define SV2_FFI_NEED_MORE 1
 
 // A frame ended before the message it holds did
@@ -100,7 +101,7 @@
 // return.
 #define SV2_FFI_ERR_INTERNAL -10
 
-// A certificate of a version other than the supported one (0).  The
+// A certificate of a version other than `SV2_FFI_CERTIFICATE_VERSION`.  The
 // version is checked before the signature
 #define SV2_FFI_ERR_CERT_VERSION -11
 
@@ -139,6 +140,9 @@
 // Seconds a clock may be off either side of a certificate's validity
 // window before the certificate is refused
 #define SV2_FFI_CERTIFICATE_TIME_LEEWAY 10
+
+// The version of a certificate that verifies
+#define SV2_FFI_CERTIFICATE_VERSION 0
 
 // A share that passes
 #define SV2_FFI_SHARE_VALID 1
@@ -588,6 +592,9 @@ typedef struct Sv2FfiExtranonceAllocator Sv2FfiExtranonceAllocator;
 // One server group channel.  Opaque to C.
 typedef struct Sv2FfiGroupChannel Sv2FfiGroupChannel;
 
+// One job factory.  Opaque to C.
+typedef struct Sv2FfiJobFactory Sv2FfiJobFactory;
+
 // One Noise session.  Opaque to C.
 typedef struct Sv2FfiNoise Sv2FfiNoise;
 
@@ -602,9 +609,10 @@ typedef struct Sv2FfiStandardChannel Sv2FfiStandardChannel;
 typedef struct Sv2FfiVardiff Sv2FfiVardiff;
 
 // A borrowed byte range.  Encoders read from it, and take a NULL `data`
-// when `len` is 0.  In a decoded record it points into the frame its Noise
-// session keeps until the session's next `sv2_ffi_noise_try_decode()` or
-// its free, never into the caller's input, and `data` is never NULL.
+// when `len` is 0.  In a decoded record it points into the frame the
+// session it was decoded on keeps (a Noise session or an unencrypted one)
+// until that session's next `_try_decode()` or its free, never into the
+// caller's input, and `data` is never NULL.
 typedef struct Sv2FfiBytes {
   const uint8_t *data;
   uint32_t len;
@@ -679,6 +687,9 @@ typedef struct Sv2FfiSetNewPrevHashMining {
 // when `len` is 0, so the record is valid for as long as the caller keeps
 // that buffer unchanged.
 typedef struct Sv2FfiClientExtendedJob {
+  // The channel id the job's message carries: the group's for a job
+  // that came through a group
+  uint32_t channel_id;
   uint32_t job_id;
   // False for a future job, which has no `ntime_start` yet
   bool has_ntime_start;
@@ -772,6 +783,8 @@ typedef struct Sv2FfiNewMiningJob {
 // A job of a client standard channel.  Plain value data with no borrowed
 // pointers.
 typedef struct Sv2FfiClientStandardJob {
+  // The channel id the job's message carries
+  uint32_t channel_id;
   uint32_t job_id;
   // False for a future job, which has no `ntime_start` yet
   bool has_ntime_start;
@@ -896,6 +909,9 @@ typedef struct Sv2FfiShareAccounting {
 // `Sv2FfiBytes` field points into the caller buffer passed to the function
 // that filled the record, and is never NULL even when `len` is 0.
 typedef struct Sv2FfiServerExtendedJob {
+  // The channel id the job's message carries: the group's for a job of
+  // a group, also once a channel has taken it
+  uint32_t channel_id;
   uint32_t job_id;
   // One of `SV2_FFI_JOB_ORIGIN_*`
   uint8_t origin;
@@ -965,6 +981,8 @@ typedef struct Sv2FfiSetNewPrevHashTemplate {
 // into the caller buffer passed to the function that filled the record,
 // and is never NULL even when `len` is 0.
 typedef struct Sv2FfiServerStandardJob {
+  // The channel id the job's message carries
+  uint32_t channel_id;
   uint32_t job_id;
   // One of `SV2_FFI_JOB_ORIGIN_*`
   uint8_t origin;
@@ -1159,8 +1177,6 @@ typedef struct Sv2FfiSubmitSharesError {
   struct Sv2FfiBytes error_code;
 } Sv2FfiSubmitSharesError;
 
-// The record of one message; `Sv2FfiMessage::msg_type` says which member
-// is live.
 // CoinbaseOutputConstraints (0x70)
 typedef struct Sv2FfiCoinbaseOutputConstraints {
   uint32_t coinbase_output_max_additional_size;
@@ -1263,6 +1279,8 @@ typedef struct Sv2FfiPushSolution {
   uint32_t version;
 } Sv2FfiPushSolution;
 
+// The record of one message; `Sv2FfiMessage::msg_type` says which member
+// is live.
 typedef union Sv2FfiMessageUnion {
   struct Sv2FfiSetupConnection setup_connection;
   struct Sv2FfiSetupConnectionSuccess setup_connection_success;
@@ -1743,6 +1761,44 @@ int32_t sv2_ffi_client_extended_channel_rejected_shares(const struct Sv2FfiClien
                                                         uint8_t *code_out,
                                                         uint32_t cap,
                                                         uint32_t *count);
+
+// Open a client extended channel whose extranonce prefix comes from
+// `allocator` and not from `o.extranonce_prefix`, which is not read: for a
+// proxy that sub-allocates the extranonce space its upstream gave it
+// (`sv2_ffi_extranonce_allocator_new_from_upstream_prefix()`).  The prefix
+// is allocated for `o.extranonce_size` rollable bytes, which the allocator
+// has to leave room for.  Otherwise as
+// `sv2_ffi_client_extended_channel_new()`, with the allocator's refusals
+// (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`).  A request
+// the channel refuses once its prefix is allocated has used that prefix all
+// the same: it stays reserved in the allocator like a freed channel's.
+//
+// # Safety
+// As `sv2_ffi_client_extended_channel_new()`; `allocator` must be a live
+// allocator.
+struct Sv2FfiClientExtendedChannel *sv2_ffi_client_extended_channel_new_with_allocator(struct Sv2FfiExtranonceAllocator *allocator,
+                                                                                       const struct Sv2FfiClientChannelOpen *o,
+                                                                                       int32_t *status);
+
+// Give the channel a new extranonce prefix from `allocator`, as
+// `sv2_ffi_client_extended_channel_set_extranonce_prefix()` does with bytes.
+// The previous prefix, when it came from an allocator too, is not
+// released here: its slot stays reserved for as long as a future, active
+// or past job created under it remains.  `SV2_FFI_ERR_CH_CAPACITY` and
+// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` as the allocator refuses, with nothing
+// allocated.
+//
+// # Safety
+// `ch` must be a live channel and `allocator` a live allocator.
+int32_t sv2_ffi_client_extended_channel_set_extranonce_prefix_from_allocator(struct Sv2FfiClientExtendedChannel *ch,
+                                                                             struct Sv2FfiExtranonceAllocator *allocator);
+
+// The channel's id, written to `*out`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_extended_channel_id(const struct Sv2FfiClientExtendedChannel *ch,
+                                           uint32_t *out);
 
 // Create a client group channel with the given `group_channel_id`.
 // Free with `sv2_ffi_client_group_channel_free()`.
@@ -2239,6 +2295,43 @@ int32_t sv2_ffi_client_standard_channel_rejected_shares(const struct Sv2FfiClien
                                                         uint32_t cap,
                                                         uint32_t *count);
 
+// Open a client standard channel whose extranonce prefix comes from
+// `allocator` and not from `o.extranonce_prefix`, which is not read: for
+// a proxy that sub-allocates the extranonce space its upstream gave it
+// (`sv2_ffi_extranonce_allocator_new_from_upstream_prefix()`).  The prefix
+// is allocated for the whole extranonce, as for a server standard channel.
+// Otherwise as `sv2_ffi_client_standard_channel_new()`, with the allocator's
+// refusal (`SV2_FFI_ERR_CH_CAPACITY`).
+// A request the channel refuses once its prefix is allocated has used
+// that prefix all the same: it stays reserved in the allocator like a
+// freed channel's.
+//
+// # Safety
+// As `sv2_ffi_client_standard_channel_new()`; `allocator` must be a live
+// allocator.
+struct Sv2FfiClientStandardChannel *sv2_ffi_client_standard_channel_new_with_allocator(struct Sv2FfiExtranonceAllocator *allocator,
+                                                                                       const struct Sv2FfiClientChannelOpen *o,
+                                                                                       int32_t *status);
+
+// Give the channel a new extranonce prefix from `allocator`, as
+// `sv2_ffi_client_standard_channel_set_extranonce_prefix()` does with bytes.
+// The previous prefix, when it came from an allocator too, is not
+// released here: its slot stays reserved for as long as a future, active
+// or past job created under it remains.  `SV2_FFI_ERR_CH_CAPACITY` when the
+// allocator has none left, with nothing allocated.
+//
+// # Safety
+// `ch` must be a live channel and `allocator` a live allocator.
+int32_t sv2_ffi_client_standard_channel_set_extranonce_prefix_from_allocator(struct Sv2FfiClientStandardChannel *ch,
+                                                                             struct Sv2FfiExtranonceAllocator *allocator);
+
+// The channel's id, written to `*out`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_standard_channel_id(const struct Sv2FfiClientStandardChannel *ch,
+                                           uint32_t *out);
+
 // Create an allocator for extranonces of `total_extranonce_len` bytes
 // (at most 32) that start with the `local_prefix_len` bytes at
 // `local_prefix` and have room for `max_channels` channels: the open ones
@@ -2443,7 +2536,9 @@ int32_t sv2_ffi_extranonce_allocator_set_upstream_prefix(struct Sv2FfiExtranonce
 // Returns NULL with `*status` set when the request is refused, including
 // `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8, which
 // comes from the miner.  A request the channel refuses once its prefix is
-// allocated (`SV2_FFI_ERR_CH_MAX_TARGET`, `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`)
+// allocated (`SV2_FFI_ERR_CH_MAX_TARGET`, `SV2_FFI_ERR_CH_NOMINAL_HASHRATE`,
+// and `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` for a `pool_tag` that leaves the
+// coinbase scriptSig no room for the extranonce)
 // has used that prefix all the same: it stays reserved in the allocator
 // like a freed channel's (stratum-mining/stratum#2577).  One the allocator
 // refuses (`SV2_FFI_ERR_CH_CAPACITY`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`)
@@ -2574,14 +2669,21 @@ int32_t sv2_ffi_extended_channel_activate_job(struct Sv2FfiExtendedChannel *ch,
 // carries, is `SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE` before the crate sees
 // the share, and is not counted.
 //
-// With a block, `*coinbase_len` gets the length of the block's coinbase
-// (the job's prefix, the extranonce and the job's suffix as handed over,
-// no witness data), and the bytes go to `coinbase` only when that length
-// is at most `coinbase_cap`; otherwise `*coinbase_len` is above
-// `coinbase_cap` and `coinbase` is untouched.  The same share sent again is
-// a duplicate, so size `coinbase` before: the job's prefix and suffix
-// lengths plus 32 always fit.  For anything but a block `*coinbase_len` is
-// 0.  Pass NULL, 0, NULL to skip the coinbase.
+// With a block, `*coinbase_len` gets the length of the block's coinbase:
+// the job's `coinbase_tx_prefix_with_bip141`, the extranonce and the job's
+// `coinbase_tx_suffix_with_bip141`, as the job's record gives them (for a
+// standard job, its `coinbase_tx_prefix` and `coinbase_tx_suffix`).  A job
+// the crate built from a template or from a custom job has the BIP141
+// marker, flag and witness in them when its outputs commit to a witness;
+// a prebuilt job's bytes are as they were handed over.  The bytes go to
+// `coinbase` only when that length is at most `coinbase_cap`; otherwise
+// `*coinbase_len` is above `coinbase_cap` and `coinbase` is untouched.
+// The same share sent again is a duplicate, so size `coinbase` before:
+// the lengths of those two fields plus 32 always fit.  The id of the
+// template the block's job was built from is in the job's record
+// (`sv2_ffi_extended_channel_active_job()`, `_past_job()`).  For anything
+// but a block `*coinbase_len` is 0.  Pass NULL, 0, NULL to skip the
+// coinbase.
 //
 // # Safety
 // `ch` must be a live channel, `share` must point at a record whose
@@ -2990,6 +3092,153 @@ int32_t sv2_ffi_extended_channel_job_origin_custom_job(const struct Sv2FfiExtend
                                                        uint32_t cap,
                                                        uint32_t *needed);
 
+// The channel's id, written to `*out`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_extended_channel_id(const struct Sv2FfiExtendedChannel *ch, uint32_t *out);
+
+// Create a job factory, which tags the coinbase scriptSigs it builds
+// `Sv2/<pool tag>/<miner tag>/`.  Each tag is UTF-8, and an empty one is
+// left out, its `/` staying.  `version_rolling_allowed` only counts for
+// extended jobs, which a channel builds.  Returns NULL for a tag that is
+// not UTF-8 or a NULL tag with a length above 0.  Free with
+// `sv2_ffi_job_factory_free()`.
+//
+// # Safety
+// `pool_tag` and `miner_tag` must point at `pool_tag_len` and
+// `miner_tag_len` readable bytes, or be NULL for 0.
+struct Sv2FfiJobFactory *sv2_ffi_job_factory_new(bool version_rolling_allowed,
+                                                 const uint8_t *pool_tag,
+                                                 uint32_t pool_tag_len,
+                                                 const uint8_t *miner_tag,
+                                                 uint32_t miner_tag_len);
+
+// Free a job factory.
+//
+// # Safety
+// `f` must be NULL or a pointer from `sv2_ffi_job_factory_new()`, not
+// freed before.
+void sv2_ffi_job_factory_free(struct Sv2FfiJobFactory *f);
+
+// The push of the factory's tag as it goes into a scriptSig: the
+// OP_PUSHBYTES opcode, then `Sv2/<pool tag>/<miner tag>/`, written to
+// `out` (capacity `cap`).  Returns its length, `SV2_FFI_ERR_OVERFLOW` when
+// `cap` is short of it, or `SV2_FFI_ERR_CH_COINBASE` for tags that make it
+// longer than the 75 bytes one such opcode pushes.
+//
+// # Safety
+// `f` must be a live factory and `out` must point at `cap` writable bytes.
+int32_t sv2_ffi_job_factory_pool_miner_tag(const struct Sv2FfiJobFactory *f,
+                                           uint8_t *out,
+                                           uint32_t cap);
+
+// How many bytes that push adds to a scriptSig, opcode included, or
+// `SV2_FFI_ERR_INVALID` for a NULL `f`.
+//
+// # Safety
+// `f` must be a live factory.
+int32_t sv2_ffi_job_factory_pool_miner_tag_size(const struct Sv2FfiJobFactory *f);
+
+// How many bytes the scriptSig the factory builds has, for a template
+// `coinbase_prefix` of `coinbase_prefix_size` bytes and a whole extranonce
+// of `full_extranonce_size`: the prefix, the tag push, and the push of the
+// extranonce.  Without a template at hand, `SV2_FFI_MAX_COINBASE_PREFIX_SIZE`
+// gives the most a template within the specification can make it.
+// `SV2_FFI_ERR_INVALID` for a NULL `f`, and `SV2_FFI_ERR_OVERFLOW` for a
+// size past what the return holds.
+//
+// # Safety
+// `f` must be a live factory.
+int32_t sv2_ffi_job_factory_script_sig_size(const struct Sv2FfiJobFactory *f,
+                                            uint32_t coinbase_prefix_size,
+                                            uint32_t full_extranonce_size);
+
+// Whether that scriptSig stays within `SV2_FFI_MAX_SCRIPT_SIG_SIZE` for a
+// whole extranonce of `full_extranonce_size` bytes and the longest
+// `coinbase_prefix` a template may carry: 1 or 0, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `f` must be a live factory.
+int32_t sv2_ffi_job_factory_fits_script_sig_budget(const struct Sv2FfiJobFactory *f,
+                                                   uint32_t full_extranonce_size);
+
+// For a Job Declaration Client: the coinbase of `template` before and
+// after its extranonce, as DeclareMiningJob carries them, written to
+// `prefix_out` and `suffix_out` with their lengths in `*prefix_out_len`
+// and `*suffix_out_len`.  `coinbase_reward_outputs`
+// (`coinbase_reward_outputs_len` bytes: the consensus serialization of the
+// outputs that pay the reward, their count first) are added to the
+// template's own, and have to add up to the template's
+// `coinbase_tx_value_remaining`, which is the caller's to ensure:
+// `SV2_FFI_ERR_CH_COINBASE` otherwise (the crate adds the values up without
+// a check: values that pass 64 bits together wrap, or make the call
+// `SV2_FFI_ERR_INTERNAL` in a build with overflow checks), as for a
+// template the crate cannot build a coinbase from, tags too long for one push among them
+// (`sv2_ffi_job_factory_pool_miner_tag()`).  `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE`
+// when the template's `coinbase_prefix`, the tags and the extranonce do
+// not fit the scriptSig.  `SV2_FFI_ERR_OVERFLOW` when an output buffer is
+// too short, with the lengths needed.
+//
+// # Safety
+// `f` must be a live factory, `template` must point at a record whose
+// byte fields describe readable memory, `coinbase_reward_outputs` must
+// point at `coinbase_reward_outputs_len` readable bytes, `prefix_out` and
+// `suffix_out` at `prefix_cap` and `suffix_cap` writable bytes (or be NULL
+// for 0), and the two length pointers must be writable.
+int32_t sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(const struct Sv2FfiJobFactory *f,
+                                                              const struct Sv2FfiNewTemplate *template_,
+                                                              const uint8_t *coinbase_reward_outputs,
+                                                              uint32_t coinbase_reward_outputs_len,
+                                                              uint32_t full_extranonce_size,
+                                                              uint8_t *prefix_out,
+                                                              uint32_t prefix_cap,
+                                                              uint32_t *prefix_out_len,
+                                                              uint8_t *suffix_out,
+                                                              uint32_t suffix_cap,
+                                                              uint32_t *suffix_out_len);
+
+// For a Job Declaration Client: the SetCustomMiningJob for `template`
+// under the chain tip `prev_hash` (32 bytes), `nbits` and `ntime_start`,
+// on the channel `channel_id`, with `request_id` and the `token`
+// (`token_len` bytes, 255 at most) the pool gave.  It is written to
+// `*out`, with its byte fields in the caller buffer `buf` (capacity
+// `cap`), which the `Sv2FfiBytes` fields of `*out` point into; the bytes
+// needed go to `*needed` (when not NULL), also on `SV2_FFI_ERR_OVERFLOW`.
+// Its `coinbase_prefix` is the template's, then the factory's tag push,
+// then the opcode that pushes `full_extranonce_size` bytes.  The reward
+// outputs are as for
+// `sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix()`, with the
+// same obligation.  `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the template's
+// `coinbase_prefix`, the tags and the extranonce do not fit the
+// scriptSig, and `SV2_FFI_ERR_CH_COINBASE` for outputs that do not add up
+// or that the crate cannot read, and for tags too long for one push.
+// `SV2_FFI_ERR_INVALID` for a token over 255 bytes.
+//
+// # Safety
+// `f` must be a live factory, `token` must point at `token_len` readable
+// bytes (or be NULL for 0), `prev_hash` at 32, `template` at a record
+// whose byte fields describe readable memory, `coinbase_reward_outputs`
+// at `coinbase_reward_outputs_len` readable bytes, `out` must be
+// writable, `buf` must point at `cap` writable bytes (or be NULL for 0),
+// and `needed` must be NULL or writable.
+int32_t sv2_ffi_job_factory_new_custom_job(const struct Sv2FfiJobFactory *f,
+                                           uint32_t channel_id,
+                                           uint32_t request_id,
+                                           const uint8_t *token,
+                                           uint32_t token_len,
+                                           const uint8_t *prev_hash,
+                                           uint32_t nbits,
+                                           uint32_t ntime_start,
+                                           const struct Sv2FfiNewTemplate *template_,
+                                           const uint8_t *coinbase_reward_outputs,
+                                           uint32_t coinbase_reward_outputs_len,
+                                           uint32_t full_extranonce_size,
+                                           struct Sv2FfiSetCustomMiningJob *out,
+                                           uint8_t *buf,
+                                           uint32_t cap,
+                                           uint32_t *needed);
+
 // Create a group channel for channels whose whole extranonce is
 // `full_extranonce_size` bytes, as a pool does.  `version_rolling_allowed`
 // is what its jobs tell the miners, and `pool_tag` (`pool_tag_len` bytes of
@@ -3221,7 +3470,8 @@ int32_t sv2_ffi_group_channel_job_origin_template(const struct Sv2FfiGroupChanne
 // Returns NULL with `*status` set when the request is refused, including
 // `SV2_FFI_ERR_INVALID` for a `user_identity` that is not UTF-8.  A
 // request the channel refuses once its prefix is allocated has used that
-// prefix all the same, as for `sv2_ffi_extended_channel_new()`.  Free with
+// prefix all the same, with the same codes as for
+// `sv2_ffi_extended_channel_new()`.  Free with
 // `sv2_ffi_standard_channel_free()`.
 //
 // # Safety
@@ -3655,6 +3905,12 @@ int32_t sv2_ffi_standard_channel_job_origin_template(const struct Sv2FfiStandard
                                                      uint32_t cap,
                                                      uint32_t *needed);
 
+// The channel's id, written to `*out`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_standard_channel_id(const struct Sv2FfiStandardChannel *ch, uint32_t *out);
+
 // The accepted-share hashes a server channel opened with
 // `expected_shares_per_minute` remembers before it refuses shares with
 // `SV2_FFI_ERR_SHARE_BUDGET`; 0 if the library panicked.
@@ -3977,8 +4233,8 @@ bool sv2_ffi_noise_is_transport(const struct Sv2FfiNoise *n);
 int32_t sv2_ffi_noise_encoded_size(const struct Sv2FfiMessage *m);
 
 // Encode the message in `m` and encrypt it into `out`, ready to send: the
-// message type and the channel_msg bit of its frame are the ones mining_sv2
-// or common_messages_sv2 assigns, and the payload goes in chunks of at most
+// message type and the channel_msg bit of its frame are the ones its
+// subprotocol crate assigns, and the payload goes in chunks of at most
 // 65519 bytes, each with its own tag.  Returns the bytes written,
 // `SV2_FFI_ERR_OVERFLOW` when `cap` is below `sv2_ffi_noise_encoded_size()`,
 // or `SV2_FFI_ERR_INVALID` for a field out of range (a `nominal_hash_rate`

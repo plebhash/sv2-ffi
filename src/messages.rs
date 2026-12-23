@@ -458,8 +458,6 @@ pub struct Sv2FfiSubmitSharesError {
     pub error_code: Sv2FfiBytes,
 }
 
-/// The record of one message; `Sv2FfiMessage::msg_type` says which member
-/// is live.
 /// CoinbaseOutputConstraints (0x70)
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -618,6 +616,8 @@ pub struct Sv2FfiPushSolution {
     pub version: u32,
 }
 
+/// The record of one message; `Sv2FfiMessage::msg_type` says which member
+/// is live.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union Sv2FfiMessageUnion {
