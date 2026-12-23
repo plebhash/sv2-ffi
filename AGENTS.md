@@ -22,15 +22,21 @@ Expose the crates' public API, not their plumbing. `binary_sv2`, `buffer_sv2`, `
 
 This repository depends on the `stratum` crates as released on crates.io, never on a git revision. A change this repository needs in a crate goes to `stratum` first, as its own issue and PR there, and reaches here with the next release. Whenever a bump of the `stratum` crates changes a message struct or a channel API, the bindings and the committed header change in the same PR as the bump.
 
+### The whole public API
+
+The C API covers the whole public API of every crate it wraps (`channels_sv2`, `codec_sv2`, `noise_sv2`, `parsers_sv2` and the four subprotocol message crates), not the part someone needed first. [`api-coverage.txt`](api-coverage.txt) has a line for every public item of those crates: the C names it is reached through, or the reason it is left out. `scripts/api-coverage.sh` checks that file against the crates and the header, and CI runs it, so an item without a line fails the build.
+
+A reason to leave an item out is one of: it is one of Rust's own means with nothing in it for C (a lifetime conversion, a generic random number generator), it is a part a channel or a session is built from and drives itself, or the human decided it, with the date. "Nobody asked for it yet" is not a reason, and neither is "it is a lot of work". Whenever the list of items left out would grow, stop and ask.
+
 ### Following a `stratum` release
 
 This repository is the layer programs in other languages bind against to reach `stratum`, so when `stratum` changes, the C API changes with it, in full. Fixing what no longer compiles is where a bump starts, not what it is. Whenever bumping the `stratum` crates, read every commit between the two releases that touches a crate this repository wraps, breaking or not, and work out what each one means for a C caller:
 
-- a new public function or type on something the C API already covers (a channel, the allocator, the handshake, a message) gets its binding in the same PR, with its C tests;
+- a new public item gets its binding in the same PR, with its C tests, and its line in `api-coverage.txt`: the check fails until it has one;
 - a behaviour change that compiles unchanged (a value a crate starts to refuse, a check it starts to make, an obligation it puts on the application) gets a test and a line in the documentation of the functions it reaches;
 - a change with no effect on a C caller is still listed, with the reason.
 
-The PR description carries that list, one entry per change, so the human can see nothing was skipped. Leaving a change out of the bindings is the human's decision, recorded there.
+The PR description carries that list, one entry per change, so the human can see nothing was skipped.
 
 Following a release in full does not make this repository more than bindings. Whenever a release leaves the application with something to get right (an order of calls, a check to make before a call, a value to keep in step with the crate), document it on the functions involved, as the crate documents it. Do not add code that makes the check on the application's behalf, and do not fill in what the crate lacks: an application written in C is trusted with what one written in Rust is trusted with, and what is missing from a crate is a `stratum` issue.
 

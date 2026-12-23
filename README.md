@@ -14,9 +14,10 @@ A static library and a header, `libsv2_ffi.a` and [`include/sv2_ffi.h`](include/
 - the 5 common, 21 mining, 7 template distribution and 8 job declaration messages as plain C records;
 - the server-side and client-side extended, standard and group channels of `channels_sv2`, with the extranonce allocator and their share accounting: jobs the crate builds from templates, jobs a client sends, and jobs handed over as bytes.
 
-Not there yet:
+Every public item of the crates is accounted for in [`api-coverage.txt`](api-coverage.txt), which CI checks against the crates: bound, or left out with its reason. Left out today, besides Rust's own means and the parts a channel or a session drives itself:
 
-- records for the extensions the crates know: a well-formed frame of one of those decodes to `SV2_FFI_ERR_UNSUPPORTED`.
+- the extensions (their messages and TLV fields): a well-formed frame of one the crates know decodes to `SV2_FFI_ERR_UNSUPPORTED`;
+- an unencrypted session (`codec_sv2`'s plain encoder and decoder).
 
 ## Layout
 

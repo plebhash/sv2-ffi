@@ -49,6 +49,25 @@ jobs:
       - name: Build, run the tests, then the C test under ASan and UBSan
         run: SANITIZE=1 ./test.sh
 
+  api:
+    name: Public API coverage
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # rustdoc's JSON output is nightly only: the nightly of the fuzz job
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.FUZZ_NIGHTLY }}
+
+      # every public item of the wrapped crates is bound, or left out in
+      # api-coverage.txt with its reason
+      - name: Check the C API against the crates' public API
+        run: NIGHTLY="$FUZZ_NIGHTLY" scripts/api-coverage.sh
+
   msrv:
     name: Rust 1.75
     runs-on: ubuntu-latest
