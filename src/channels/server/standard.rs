@@ -11,8 +11,8 @@ use mining_sv2::SubmitSharesStandardOwned;
 
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
 use crate::channels::server::{
-    accounting, chain_tip, hash_out, le_target, outputs, prebuilt, share_status, standard_job_out, tag, user_identity,
-    Sv2FfiGroupChannel, Sv2FfiServerStandardJob,
+    accounting, chain_tip, hash_out, le_target, origin_template_out, outputs, prebuilt, share_status, standard_job_out,
+    tag, user_identity, Sv2FfiGroupChannel, Sv2FfiServerStandardJob,
 };
 use crate::channels::{
     alloc_err, Sv2FfiChannelOpen, Sv2FfiExtranonceAllocator, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
@@ -1036,6 +1036,52 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_seen_shares_budget_exhausted(
                 .inner
                 .get_share_accounting()
                 .is_seen_shares_budget_exhausted() as i32)
+        })())
+    })
+}
+
+/// The NewTemplate the job `job_id` of the channel was built from, written
+/// to `*out` with its byte fields in the caller buffer `buf`, which the
+/// `Sv2FfiBytes` fields of `*out` point into.  The job is looked for among
+/// the active, future, past and stale ones, in that order.
+/// `SV2_FFI_ERR_CH_JOB_ID` when there is no such job, and
+/// `SV2_FFI_ERR_CH_JOB_ORIGIN` for one that was not built from a template.
+/// `buf`, `cap` and `needed` are as for
+/// `sv2_ffi_extended_channel_active_job()`.
+///
+/// # Safety
+/// As `sv2_ffi_extended_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_job_origin_template(
+    ch: *const Sv2FfiStandardChannel,
+    job_id: u32,
+    out: *mut Sv2FfiNewTemplate,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let (ch, out, buf) = unsafe { (obj(ch)?, obj_mut(out)?, output(buf, cap as usize)?) };
+            origin_template_out(
+                ch.inner
+                    .get_active_job()
+                    .filter(|j| j.get_job_id() == job_id)
+                    .or_else(|| ch.inner.get_future_job(job_id))
+                    .or_else(|| ch.inner.get_past_job(job_id))
+                    .or_else(|| ch.inner.get_stale_job(job_id))
+                    .ok_or(SV2_FFI_ERR_CH_JOB_ID)?
+                    .get_origin(),
+                out,
+                buf,
+                needed,
+            )
         })())
     })
 }

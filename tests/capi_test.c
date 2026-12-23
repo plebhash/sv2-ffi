@@ -1343,6 +1343,32 @@ static void test_template_jobs(void) {
 		CHECK_EQ(sv2_ffi_try_strip_bip141(p, 4, q, 4, p, sizeof(p), NULL, q, sizeof(q), &qlen), SV2_FFI_ERR_INVALID);
 	}
 	CHECK_EQ(sv2_ffi_extended_channel_future_job(ext, job_id + 5, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	// what the job was built from: the template, as it was given
+	{
+		Sv2FfiNewTemplate origin;
+		Sv2FfiSetCustomMiningJob not_one;
+
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_template(ext, job_id, &origin, NULL, 0, &needed), SV2_FFI_ERR_OVERFLOW);
+		CHECK(needed > 0);
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_template(ext, job_id, &origin, buf, sizeof(buf), &needed), SV2_FFI_OK);
+		CHECK(origin.template_id == 1 && origin.future_template && origin.coinbase_tx_outputs_count == 1);
+		CHECK(origin.coinbase_prefix.len == sizeof(coinbase_prefix) &&
+		      memcmp(origin.coinbase_prefix.data, coinbase_prefix, sizeof(coinbase_prefix)) == 0);
+		CHECK(origin.coinbase_tx_outputs.len == sizeof(template_outputs) &&
+		      memcmp(origin.coinbase_tx_outputs.data, template_outputs, sizeof(template_outputs)) == 0);
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_custom_job(ext, job_id, &not_one, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_CH_JOB_ORIGIN);
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_template(ext, job_id + 5, &origin, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_CH_JOB_ID);
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_template(ext, job_id, NULL, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_INVALID);
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_template(NULL, job_id, &origin, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_INVALID);
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_custom_job(NULL, job_id, &not_one, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_INVALID);
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_custom_job(ext, job_id, NULL, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_INVALID);
+	}
 	CHECK_EQ(sv2_ffi_extended_channel_future_job(ext, job_id, NULL, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extended_channel_future_job(NULL, job_id, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
 
@@ -1388,6 +1414,19 @@ static void test_template_jobs(void) {
 	                                       sjob.extranonce_prefix.data, sjob.extranonce_prefix.len, NULL, 0, out32),
 	         SV2_FFI_OK);
 	CHECK(memcmp(out32, sjob.merkle_root, 32) == 0);
+	{
+		Sv2FfiNewTemplate origin;
+
+		CHECK_EQ(sv2_ffi_standard_channel_job_origin_template(std, sjob.job_id, &origin, buf, sizeof(buf), &needed),
+		         SV2_FFI_OK);
+		CHECK_EQ(origin.template_id, 1);
+		CHECK_EQ(sv2_ffi_standard_channel_job_origin_template(std, 12345, &origin, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_CH_JOB_ID);
+		CHECK_EQ(sv2_ffi_standard_channel_job_origin_template(NULL, sjob.job_id, &origin, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_INVALID);
+		// the standard record's fields point into `buf`: read it again
+		CHECK_EQ(sv2_ffi_standard_channel_active_job(std, &sjob, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	}
 	CHECK_EQ(sv2_ffi_standard_channel_active_job(std, &sjob, NULL, 0, &needed), SV2_FFI_ERR_OVERFLOW);
 	CHECK_EQ(sv2_ffi_standard_channel_active_job(NULL, &sjob, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_standard_channel_future_job(std, sjob.job_id, &sjob, buf, sizeof(buf), &needed),
@@ -1430,6 +1469,16 @@ static void test_template_jobs(void) {
 	CHECK_EQ(sv2_ffi_group_channel_active_job(grp, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
 	group_job = job.job_id;
 	CHECK(job.has_template_id && job.template_id == 1 && job.has_ntime_start);
+	{
+		Sv2FfiNewTemplate origin;
+
+		CHECK_EQ(sv2_ffi_group_channel_job_origin_template(grp, group_job, &origin, buf, sizeof(buf), &needed), SV2_FFI_OK);
+		CHECK_EQ(origin.template_id, 1);
+		CHECK_EQ(sv2_ffi_group_channel_job_origin_template(grp, group_job + 9, &origin, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_CH_JOB_ID);
+		CHECK_EQ(sv2_ffi_group_channel_job_origin_template(NULL, group_job, &origin, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_INVALID);
+	}
 	CHECK_EQ(sv2_ffi_group_channel_active_job(NULL, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_group_channel_future_job(grp, group_job + 9, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
 	CHECK_EQ(sv2_ffi_extended_channel_on_group_channel_job(ext, grp, group_job), SV2_FFI_OK);
@@ -1483,6 +1532,19 @@ static void test_template_jobs(void) {
 	CHECK_EQ(job.job_id, job_id);
 	CHECK_EQ(job.origin, SV2_FFI_JOB_ORIGIN_CUSTOM);
 	CHECK(!job.has_template_id);
+	{
+		Sv2FfiSetCustomMiningJob origin;
+		Sv2FfiNewTemplate not_one;
+
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_custom_job(ext, job_id, &origin, buf, sizeof(buf), &needed),
+		         SV2_FFI_OK);
+		CHECK(origin.request_id == 1 && origin.token.len == 1 && origin.token.data[0] == 't');
+		CHECK(memcmp(origin.prev_hash, tip, 32) == 0);
+		CHECK(origin.coinbase_tx_outputs.len == sizeof(reward_outputs) &&
+		      memcmp(origin.coinbase_tx_outputs.data, reward_outputs, sizeof(reward_outputs)) == 0);
+		CHECK_EQ(sv2_ffi_extended_channel_job_origin_template(ext, job_id, &not_one, buf, sizeof(buf), &needed),
+		         SV2_FFI_ERR_CH_JOB_ORIGIN);
+	}
 	CHECK_EQ(sv2_ffi_extended_channel_on_set_custom_mining_job(ext, NULL, &job_id), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extended_channel_on_set_custom_mining_job(ext, &custom, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extended_channel_on_set_custom_mining_job(NULL, &custom, &job_id), SV2_FFI_ERR_INVALID);

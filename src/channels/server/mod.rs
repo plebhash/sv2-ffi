@@ -15,6 +15,7 @@ use channels_sv2::server::share_accounting::{ShareAccounting, ShareValidationErr
 use mining_sv2::ERROR_CODE_SUBMIT_SHARES_INVALID_NON_ROLLABLE_VERSION_BIT;
 
 use crate::channels::client::lay_out_job;
+use crate::channels::SV2_FFI_ERR_CH_JOB_ORIGIN;
 use crate::channels::{
     Sv2FfiPrebuiltJob, Sv2FfiShareAccounting, SV2_FFI_ERR_SHARE_BUDGET, SV2_FFI_ERR_SHARE_DUPLICATE,
     SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE, SV2_FFI_ERR_SHARE_INVALID, SV2_FFI_ERR_SHARE_JOB_ID,
@@ -22,6 +23,7 @@ use crate::channels::{
     SV2_FFI_ERR_SHARE_VERSION_BIT, SV2_FFI_SHARE_BLOCK, SV2_FFI_SHARE_VALID,
 };
 use crate::ffi::{input, obj, output, Sv2FfiBytes};
+use crate::messages::{Sv2FfiNewTemplate, Sv2FfiSetCustomMiningJob};
 use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_OK};
 
 pub mod extended;
@@ -215,6 +217,86 @@ pub(crate) fn standard_job_out(
         coinbase_tx_suffix: parts[1],
         extranonce_prefix: parts[2],
         coinbase_outputs: parts[3],
+    };
+    Ok(SV2_FFI_OK)
+}
+
+/// Write the NewTemplate a job was built from to `*out`, its byte fields
+/// into `buf`, as `sv2_ffi_extended_channel_job_origin_template()`
+/// documents.
+pub(crate) fn origin_template_out(
+    origin: &JobOrigin,
+    out: &mut Sv2FfiNewTemplate,
+    buf: &mut [u8],
+    needed: Option<&mut u32>,
+) -> Result<i32, i32> {
+    let JobOrigin::NewTemplate(t) = origin else {
+        return Err(SV2_FFI_ERR_CH_JOB_ORIGIN);
+    };
+    let hashes = t.merkle_path.as_slice();
+    let (merkle_path, [coinbase_prefix, coinbase_tx_outputs]) = lay_out_job(
+        hashes,
+        [t.coinbase_prefix.as_bytes(), t.coinbase_tx_outputs.as_bytes()],
+        buf,
+        needed,
+    )?;
+    *out = Sv2FfiNewTemplate {
+        template_id: t.template_id,
+        future_template: t.future_template,
+        version: t.version,
+        coinbase_tx_version: t.coinbase_tx_version,
+        coinbase_prefix,
+        coinbase_tx_input_sequence: t.coinbase_tx_input_sequence,
+        coinbase_tx_value_remaining: t.coinbase_tx_value_remaining,
+        coinbase_tx_outputs_count: t.coinbase_tx_outputs_count,
+        coinbase_tx_outputs,
+        coinbase_tx_locktime: t.coinbase_tx_locktime,
+        merkle_path_count: hashes.len() as u8,
+        merkle_path,
+    };
+    Ok(SV2_FFI_OK)
+}
+
+/// Write the SetCustomMiningJob a job was built from to `*out`, its byte
+/// fields into `buf`, as
+/// `sv2_ffi_extended_channel_job_origin_custom_job()` documents.
+pub(crate) fn origin_custom_job_out(
+    origin: &JobOrigin,
+    out: &mut Sv2FfiSetCustomMiningJob,
+    buf: &mut [u8],
+    needed: Option<&mut u32>,
+) -> Result<i32, i32> {
+    let JobOrigin::SetCustomMiningJob(j) = origin else {
+        return Err(SV2_FFI_ERR_CH_JOB_ORIGIN);
+    };
+    let hashes = j.merkle_path.as_slice();
+    let (merkle_path, [token, coinbase_prefix, coinbase_tx_outputs]) = lay_out_job(
+        hashes,
+        [
+            j.token.as_bytes(),
+            j.coinbase_prefix.as_bytes(),
+            j.coinbase_tx_outputs.as_bytes(),
+        ],
+        buf,
+        needed,
+    )?;
+    let mut prev_hash = [0u8; 32];
+    prev_hash.copy_from_slice(j.prev_hash.as_bytes());
+    *out = Sv2FfiSetCustomMiningJob {
+        channel_id: j.channel_id,
+        request_id: j.request_id,
+        token,
+        version: j.version,
+        prev_hash,
+        ntime_start: j.ntime_start,
+        nbits: j.nbits,
+        coinbase_tx_version: j.coinbase_tx_version,
+        coinbase_prefix,
+        coinbase_tx_input_n_sequence: j.coinbase_tx_input_n_sequence,
+        coinbase_tx_outputs,
+        coinbase_tx_locktime: j.coinbase_tx_locktime,
+        merkle_path_count: hashes.len() as u8,
+        merkle_path,
     };
     Ok(SV2_FFI_OK)
 }

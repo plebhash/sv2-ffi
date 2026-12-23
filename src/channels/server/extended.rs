@@ -10,8 +10,8 @@ use mining_sv2::SubmitSharesExtendedOwned;
 
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
 use crate::channels::server::{
-    accounting, chain_tip, extended_job_out, hash_out, le_target, outputs, prebuilt, share_status, tag, user_identity,
-    Sv2FfiGroupChannel, Sv2FfiServerExtendedJob,
+    accounting, chain_tip, extended_job_out, hash_out, le_target, origin_custom_job_out, origin_template_out, outputs,
+    prebuilt, share_status, tag, user_identity, Sv2FfiGroupChannel, Sv2FfiServerExtendedJob,
 };
 use crate::channels::{
     alloc_err, Sv2FfiChannelOpen, Sv2FfiExtranonceAllocator, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
@@ -1169,6 +1169,90 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_seen_shares_budget_exhausted(
                 .inner
                 .get_share_accounting()
                 .is_seen_shares_budget_exhausted() as i32)
+        })())
+    })
+}
+
+/// The NewTemplate the job `job_id` of the channel was built from, written
+/// to `*out` with its byte fields in the caller buffer `buf`, which the
+/// `Sv2FfiBytes` fields of `*out` point into.  The job is looked for among
+/// the active, future and past ones, in that order.  `SV2_FFI_ERR_CH_JOB_ID`
+/// when there is no such job, and `SV2_FFI_ERR_CH_JOB_ORIGIN` for one that
+/// was not built from a template.  `buf`, `cap` and `needed` are as for
+/// `sv2_ffi_extended_channel_active_job()`.
+///
+/// # Safety
+/// As `sv2_ffi_extended_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extended_channel_job_origin_template(
+    ch: *const Sv2FfiExtendedChannel,
+    job_id: u32,
+    out: *mut Sv2FfiNewTemplate,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let (ch, out, buf) = unsafe { (obj(ch)?, obj_mut(out)?, output(buf, cap as usize)?) };
+            origin_template_out(
+                ch.inner
+                    .get_active_job()
+                    .filter(|j| j.get_job_id() == job_id)
+                    .or_else(|| ch.inner.get_future_job(job_id))
+                    .or_else(|| ch.inner.get_past_job(job_id))
+                    .ok_or(SV2_FFI_ERR_CH_JOB_ID)?
+                    .get_origin(),
+                out,
+                buf,
+                needed,
+            )
+        })())
+    })
+}
+
+/// As `sv2_ffi_extended_channel_job_origin_template()`, for the
+/// SetCustomMiningJob of a client: `SV2_FFI_ERR_CH_JOB_ORIGIN` for a job
+/// that was not built from one.
+///
+/// # Safety
+/// As `sv2_ffi_extended_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extended_channel_job_origin_custom_job(
+    ch: *const Sv2FfiExtendedChannel,
+    job_id: u32,
+    out: *mut Sv2FfiSetCustomMiningJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let (ch, out, buf) = unsafe { (obj(ch)?, obj_mut(out)?, output(buf, cap as usize)?) };
+            origin_custom_job_out(
+                ch.inner
+                    .get_active_job()
+                    .filter(|j| j.get_job_id() == job_id)
+                    .or_else(|| ch.inner.get_future_job(job_id))
+                    .or_else(|| ch.inner.get_past_job(job_id))
+                    .ok_or(SV2_FFI_ERR_CH_JOB_ID)?
+                    .get_origin(),
+                out,
+                buf,
+                needed,
+            )
         })())
     })
 }

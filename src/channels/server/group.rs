@@ -12,7 +12,9 @@ use channels_sv2::server::jobs::error::JobFactoryError;
 use channels_sv2::server::jobs::extended::ExtendedJob;
 
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
-use crate::channels::server::{chain_tip, extended_job_out, outputs, prebuilt, tag, Sv2FfiServerExtendedJob};
+use crate::channels::server::{
+    chain_tip, extended_job_out, origin_template_out, outputs, prebuilt, tag, Sv2FfiServerExtendedJob,
+};
 use crate::channels::{
     Sv2FfiPrebuiltJob, SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE,
     SV2_FFI_ERR_CH_JOB_ID, SV2_FFI_ERR_CH_NTIME_START, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE,
@@ -558,6 +560,44 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_on_set_new_prev_hash(
             let (ch, m) = unsafe { (obj_mut(ch)?, owned_set_new_prev_hash_template(m)?) };
             ch.inner.on_set_new_prev_hash(m).map_err(err)?;
             Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The NewTemplate the job `job_id` of the group was built from, written to
+/// `*out` with its byte fields in the caller buffer `buf`, which the
+/// `Sv2FfiBytes` fields of `*out` point into.  The job is looked for among
+/// the active and future ones, in that order.  `SV2_FFI_ERR_CH_JOB_ID` when
+/// there is no such job, and `SV2_FFI_ERR_CH_JOB_ORIGIN` for one that was
+/// not built from a template.  `buf`, `cap` and `needed` are as for
+/// `sv2_ffi_extended_channel_active_job()`.
+///
+/// # Safety
+/// As `sv2_ffi_extended_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_group_channel_job_origin_template(
+    ch: *const Sv2FfiGroupChannel,
+    job_id: u32,
+    out: *mut Sv2FfiNewTemplate,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let (ch, out, buf) = unsafe { (obj(ch)?, obj_mut(out)?, output(buf, cap as usize)?) };
+            origin_template_out(
+                ch.job(job_id).ok_or(SV2_FFI_ERR_CH_JOB_ID)?.get_origin(),
+                out,
+                buf,
+                needed,
+            )
         })())
     })
 }

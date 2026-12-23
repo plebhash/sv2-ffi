@@ -194,6 +194,10 @@
 // A channel whose full extranonce size is not the group channel's
 #define SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE -42
 
+// The job was not built from what was asked for: its `origin` says what
+// it was built from
+#define SV2_FFI_ERR_CH_JOB_ORIGIN -43
+
 // The share is invalid for another reason: "invalid-share"
 #define SV2_FFI_ERR_SHARE_INVALID -30
 
@@ -2956,6 +2960,36 @@ int32_t sv2_ffi_extended_channel_rejected_shares(const struct Sv2FfiExtendedChan
 // `ch` must be a live channel.
 int32_t sv2_ffi_extended_channel_seen_shares_budget_exhausted(const struct Sv2FfiExtendedChannel *ch);
 
+// The NewTemplate the job `job_id` of the channel was built from, written
+// to `*out` with its byte fields in the caller buffer `buf`, which the
+// `Sv2FfiBytes` fields of `*out` point into.  The job is looked for among
+// the active, future and past ones, in that order.  `SV2_FFI_ERR_CH_JOB_ID`
+// when there is no such job, and `SV2_FFI_ERR_CH_JOB_ORIGIN` for one that
+// was not built from a template.  `buf`, `cap` and `needed` are as for
+// `sv2_ffi_extended_channel_active_job()`.
+//
+// # Safety
+// As `sv2_ffi_extended_channel_active_job()`.
+int32_t sv2_ffi_extended_channel_job_origin_template(const struct Sv2FfiExtendedChannel *ch,
+                                                     uint32_t job_id,
+                                                     struct Sv2FfiNewTemplate *out,
+                                                     uint8_t *buf,
+                                                     uint32_t cap,
+                                                     uint32_t *needed);
+
+// As `sv2_ffi_extended_channel_job_origin_template()`, for the
+// SetCustomMiningJob of a client: `SV2_FFI_ERR_CH_JOB_ORIGIN` for a job
+// that was not built from one.
+//
+// # Safety
+// As `sv2_ffi_extended_channel_active_job()`.
+int32_t sv2_ffi_extended_channel_job_origin_custom_job(const struct Sv2FfiExtendedChannel *ch,
+                                                       uint32_t job_id,
+                                                       struct Sv2FfiSetCustomMiningJob *out,
+                                                       uint8_t *buf,
+                                                       uint32_t cap,
+                                                       uint32_t *needed);
+
 // Create a group channel for channels whose whole extranonce is
 // `full_extranonce_size` bytes, as a pool does.  `version_rolling_allowed`
 // is what its jobs tell the miners, and `pool_tag` (`pool_tag_len` bytes of
@@ -3162,6 +3196,23 @@ int32_t sv2_ffi_group_channel_activate_job(struct Sv2FfiGroupChannel *ch,
 // `ch` must be a live group channel and `m` must point at a record.
 int32_t sv2_ffi_group_channel_on_set_new_prev_hash(struct Sv2FfiGroupChannel *ch,
                                                    const struct Sv2FfiSetNewPrevHashTemplate *m);
+
+// The NewTemplate the job `job_id` of the group was built from, written to
+// `*out` with its byte fields in the caller buffer `buf`, which the
+// `Sv2FfiBytes` fields of `*out` point into.  The job is looked for among
+// the active and future ones, in that order.  `SV2_FFI_ERR_CH_JOB_ID` when
+// there is no such job, and `SV2_FFI_ERR_CH_JOB_ORIGIN` for one that was
+// not built from a template.  `buf`, `cap` and `needed` are as for
+// `sv2_ffi_extended_channel_active_job()`.
+//
+// # Safety
+// As `sv2_ffi_extended_channel_active_job()`.
+int32_t sv2_ffi_group_channel_job_origin_template(const struct Sv2FfiGroupChannel *ch,
+                                                  uint32_t job_id,
+                                                  struct Sv2FfiNewTemplate *out,
+                                                  uint8_t *buf,
+                                                  uint32_t cap,
+                                                  uint32_t *needed);
 
 // Open a standard channel with a prefix from `allocator`: the whole
 // extranonce, with the rollable part zero.  The channel's target is the
@@ -3585,6 +3636,24 @@ int32_t sv2_ffi_standard_channel_rejected_shares(const struct Sv2FfiStandardChan
 // # Safety
 // `ch` must be a live channel.
 int32_t sv2_ffi_standard_channel_seen_shares_budget_exhausted(const struct Sv2FfiStandardChannel *ch);
+
+// The NewTemplate the job `job_id` of the channel was built from, written
+// to `*out` with its byte fields in the caller buffer `buf`, which the
+// `Sv2FfiBytes` fields of `*out` point into.  The job is looked for among
+// the active, future, past and stale ones, in that order.
+// `SV2_FFI_ERR_CH_JOB_ID` when there is no such job, and
+// `SV2_FFI_ERR_CH_JOB_ORIGIN` for one that was not built from a template.
+// `buf`, `cap` and `needed` are as for
+// `sv2_ffi_extended_channel_active_job()`.
+//
+// # Safety
+// As `sv2_ffi_extended_channel_active_job()`.
+int32_t sv2_ffi_standard_channel_job_origin_template(const struct Sv2FfiStandardChannel *ch,
+                                                     uint32_t job_id,
+                                                     struct Sv2FfiNewTemplate *out,
+                                                     uint8_t *buf,
+                                                     uint32_t cap,
+                                                     uint32_t *needed);
 
 // The accepted-share hashes a server channel opened with
 // `expected_shares_per_minute` remembers before it refuses shares with
