@@ -14,8 +14,8 @@
 use channels_sv2::extranonce_manager::{ExtranonceAllocator, ExtranonceAllocatorError};
 
 use crate::channels::{SV2_FFI_ERR_CH_CAPACITY, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_OTHER};
-use crate::ffi::{guard, input, obj, obj_mut, ret};
-use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_OK};
+use crate::ffi::{guard, input, obj, obj_mut, output, ret};
+use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
 
 /// One extranonce allocator.  Opaque to C.
 pub struct Sv2FfiExtranonceAllocator {
@@ -74,6 +74,53 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_new(
             return core::ptr::null_mut();
         };
         match ExtranonceAllocator::new(prefix.to_vec(), total_extranonce_len, max_channels, random_len, seed) {
+            Ok(inner) => Box::into_raw(Box::new(Sv2FfiExtranonceAllocator { inner })),
+            Err(_) => core::ptr::null_mut(),
+        }
+    })
+}
+
+/// As `sv2_ffi_extranonce_allocator_new()`, for a proxy: every prefix
+/// starts with the `upstream_prefix_len` bytes at `upstream_prefix`, the
+/// ones the proxy's own upstream assigned it, and `total_extranonce_len`
+/// counts them.  `local_prefix` follows them.
+///
+/// # Safety
+/// As `sv2_ffi_extranonce_allocator_new()`; `upstream_prefix` must point at
+/// `upstream_prefix_len` readable bytes, or be NULL when that is 0.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_new_from_upstream_prefix(
+    upstream_prefix: *const u8,
+    upstream_prefix_len: u32,
+    local_prefix: *const u8,
+    local_prefix_len: u32,
+    total_extranonce_len: u8,
+    max_channels: u32,
+    random_len: u8,
+    seed: *const u8,
+) -> *mut Sv2FfiExtranonceAllocator {
+    guard(core::ptr::null_mut(), || {
+        // SAFETY: forwarded to the caller
+        let (Ok(upstream), Ok(prefix), Ok(seed)) = (unsafe {
+            (
+                input(upstream_prefix, upstream_prefix_len as usize),
+                input(local_prefix, local_prefix_len as usize),
+                input(seed, 16),
+            )
+        }) else {
+            return core::ptr::null_mut();
+        };
+        let Ok(seed) = <[u8; 16]>::try_from(seed) else {
+            return core::ptr::null_mut();
+        };
+        match ExtranonceAllocator::from_upstream_prefix(
+            upstream.to_vec(),
+            prefix.to_vec(),
+            total_extranonce_len,
+            max_channels,
+            random_len,
+            seed,
+        ) {
             Ok(inner) => Box::into_raw(Box::new(Sv2FfiExtranonceAllocator { inner })),
             Err(_) => core::ptr::null_mut(),
         }
@@ -189,5 +236,205 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_random_len(a: *const Sv2Ff
             Ok(a) => a.inner.random_len() as i32,
             Err(_) => SV2_FFI_ERR_INVALID,
         }
+    })
+}
+
+/// The number of prefixes held by a channel, written to `*out`.
+///
+/// # Safety
+/// `a` must be a live allocator and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_allocated_count(
+    a: *const Sv2FfiExtranonceAllocator,
+    out: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (a, out) = unsafe { (obj(a)?, obj_mut(out)?) };
+            *out = a.inner.allocated_count();
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The `max_channels` the allocator was created with, written to `*out`.
+///
+/// # Safety
+/// `a` must be a live allocator and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_max_channels(
+    a: *const Sv2FfiExtranonceAllocator,
+    out: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (a, out) = unsafe { (obj(a)?, obj_mut(out)?) };
+            *out = a.inner.max_channels();
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The whole extranonce length the allocator works with, or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `a` must be a live allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_total_extranonce_len(a: *const Sv2FfiExtranonceAllocator) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        // SAFETY: forwarded to the caller
+        match unsafe { obj(a) } {
+            Ok(a) => a.inner.total_extranonce_len() as i32,
+            Err(_) => SV2_FFI_ERR_INVALID,
+        }
+    })
+}
+
+/// The length of the prefix of an extended channel: the upstream's bytes,
+/// the local prefix, the index and the random bytes, or
+/// `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `a` must be a live allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_full_prefix_len(a: *const Sv2FfiExtranonceAllocator) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        // SAFETY: forwarded to the caller
+        match unsafe { obj(a) } {
+            Ok(a) => a.inner.full_prefix_len() as i32,
+            Err(_) => SV2_FFI_ERR_INVALID,
+        }
+    })
+}
+
+/// The bytes of a prefix the allocator uses for its index, or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `a` must be a live allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_local_index_len(a: *const Sv2FfiExtranonceAllocator) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        // SAFETY: forwarded to the caller
+        match unsafe { obj(a) } {
+            Ok(a) => a.inner.local_index_len() as i32,
+            Err(_) => SV2_FFI_ERR_INVALID,
+        }
+    })
+}
+
+/// The length of the local prefix, or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `a` must be a live allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_local_prefix_len(a: *const Sv2FfiExtranonceAllocator) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        // SAFETY: forwarded to the caller
+        match unsafe { obj(a) } {
+            Ok(a) => a.inner.local_prefix_len() as i32,
+            Err(_) => SV2_FFI_ERR_INVALID,
+        }
+    })
+}
+
+/// The length of the upstream's part of every prefix, 0 for an allocator
+/// without one, or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `a` must be a live allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_upstream_prefix_len(a: *const Sv2FfiExtranonceAllocator) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        // SAFETY: forwarded to the caller
+        match unsafe { obj(a) } {
+            Ok(a) => a.inner.upstream_prefix_len() as i32,
+            Err(_) => SV2_FFI_ERR_INVALID,
+        }
+    })
+}
+
+/// The local prefix the allocator was created with, written to `out`
+/// (capacity `cap`).  Returns their number, or `SV2_FFI_ERR_OVERFLOW`.
+///
+/// # Safety
+/// `a` must be a live allocator and `out` must point at `cap` writable
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_local_prefix(
+    a: *const Sv2FfiExtranonceAllocator,
+    out: *mut u8,
+    cap: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (a, out) = unsafe { (obj(a)?, output(out, cap as usize)?) };
+            let bytes = a.inner.local_prefix();
+            if bytes.len() > out.len() {
+                return Err(SV2_FFI_ERR_OVERFLOW);
+            }
+            out[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len() as i32)
+        })())
+    })
+}
+
+/// The upstream's part of every prefix, written to `out` (capacity `cap`).
+/// Returns their number, or `SV2_FFI_ERR_OVERFLOW`.
+///
+/// # Safety
+/// `a` must be a live allocator and `out` must point at `cap` writable
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_upstream_prefix(
+    a: *const Sv2FfiExtranonceAllocator,
+    out: *mut u8,
+    cap: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (a, out) = unsafe { (obj(a)?, output(out, cap as usize)?) };
+            let bytes = a.inner.upstream_prefix();
+            if bytes.len() > out.len() {
+                return Err(SV2_FFI_ERR_OVERFLOW);
+            }
+            out[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len() as i32)
+        })())
+    })
+}
+
+/// For a proxy whose own upstream changed its extranonce prefix: from now
+/// on every prefix starts with the `len` bytes at `upstream_prefix`.  The
+/// local prefix, the index, the random bytes and the rollable size stay as
+/// they are, so the whole extranonce grows or shrinks with the upstream's
+/// part; `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` leaves the allocator unchanged
+/// when it would exceed 32 bytes.  The prefixes already handed out are not
+/// touched: each channel is told with its own
+/// `_set_upstream_extranonce_prefix()`, a group channel of its new size,
+/// and the miners with SetExtranoncePrefix.  Carrying the change through
+/// all of them, or not at all, is the caller's.
+///
+/// # Safety
+/// `a` must be a live allocator and `upstream_prefix` must point at `len`
+/// readable bytes, or be NULL when `len` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_set_upstream_prefix(
+    a: *mut Sv2FfiExtranonceAllocator,
+    upstream_prefix: *const u8,
+    len: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (a, prefix) = unsafe { (obj_mut(a)?, input(upstream_prefix, len as usize)?) };
+            a.inner
+                .set_upstream_prefix(prefix.to_vec())
+                .map_err(|_| SV2_FFI_ERR_CH_EXTRANONCE_SIZE)?;
+            Ok(SV2_FFI_OK)
+        })())
     })
 }

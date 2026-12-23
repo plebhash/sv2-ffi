@@ -33,10 +33,12 @@ use crate::ffi::{guard, Sv2FfiBytes};
 pub mod client;
 pub mod extranonce;
 pub mod server;
+pub mod utils;
 
 pub use client::*;
 pub use extranonce::*;
 pub use server::*;
+pub use utils::*;
 
 /// A share that passes
 pub const SV2_FFI_SHARE_VALID: i32 = 1;

@@ -242,6 +242,45 @@
 // (`sv2_ffi_extended_channel_prebuilt_job()`)
 #define SV2_FFI_JOB_ORIGIN_PREBUILT 2
 
+// The bits of a block header version a miner may roll (BIP323)
+#define SV2_FFI_VERSION_ROLLING_MASK 536870880
+
+// How far past its job's `ntime_start` a share's `ntime` may be, in
+// seconds
+#define SV2_FFI_MAX_FUTURE_BLOCK_TIME 7200
+
+// The most bytes a coinbase scriptSig may have, by consensus
+#define SV2_FFI_MAX_SCRIPT_SIG_SIZE 100
+
+// The most bytes of `coinbase_prefix` a template may carry
+#define SV2_FFI_MAX_COINBASE_PREFIX_SIZE 8
+
+// The most bytes an extranonce may have
+#define SV2_FFI_MAX_EXTRANONCE_LEN 32
+
+// The minutes a chain tip is assumed to last at most, which a server
+// channel's seen-shares budget is sized for
+#define SV2_FFI_WORST_CASE_TIP_MINUTES 600
+
+// How many times the expected share rate that budget allows for
+#define SV2_FFI_SEEN_SHARES_MARGIN 2
+
+// The least a server channel's seen-shares budget is
+#define SV2_FFI_MIN_SEEN_SHARES_CAP 4096
+
+// The most a server channel's seen-shares budget is
+#define SV2_FFI_MAX_SEEN_SHARES_CAP 1048576
+
+// The most future jobs a client channel keeps; the oldest goes first
+#define SV2_FFI_CLIENT_MAX_FUTURE_JOBS 16
+
+// The most past jobs a client channel keeps under a chain tip by default
+// (`Sv2FfiClientChannelOpen::max_past_jobs` of 0)
+#define SV2_FFI_CLIENT_MAX_PAST_JOBS 16
+
+// The most accepted-share hashes a client channel remembers
+#define SV2_FFI_CLIENT_MAX_SEEN_SHARES 4096
+
 // SetupConnection
 #define SV2_FFI_MSG_SETUP_CONNECTION 0
 
@@ -389,6 +428,10 @@ typedef struct Sv2FfiNoise Sv2FfiNoise;
 
 // One standard channel.  Opaque to C.
 typedef struct Sv2FfiStandardChannel Sv2FfiStandardChannel;
+
+// The vardiff state of one channel (`channels_sv2::VardiffState`): the
+// shares seen since the last adjustment and when that was.  Opaque to C.
+typedef struct Sv2FfiVardiff Sv2FfiVardiff;
 
 // A borrowed byte range.  Encoders read from it, and take a NULL `data`
 // when `len` is 0.  In a decoded record it points into the frame its Noise
@@ -775,6 +818,13 @@ typedef struct Sv2FfiServerStandardJob {
   // serialization: their count, then each output
   struct Sv2FfiBytes coinbase_outputs;
 } Sv2FfiServerStandardJob;
+
+// One coinbase output: its value in satoshis and its scriptPubKey, which
+// points into the bytes the output was read from.
+typedef struct Sv2FfiTxOut {
+  uint64_t value;
+  struct Sv2FfiBytes script_pubkey;
+} Sv2FfiTxOut;
 
 // The certificate a responder presented to
 // `sv2_ffi_noise_initiator_step2()`.  The validity window is given twice:
@@ -1485,6 +1535,47 @@ int32_t sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(struct 
                                                                          const struct Sv2FfiSetCustomMiningJob *job,
                                                                          const struct Sv2FfiSetCustomMiningJobSuccess *success);
 
+// Whether the channel remembers `hash` (32 bytes: the double SHA-256 of a
+// block header, as `sv2_ffi_client_extended_channel_validate_share()` writes
+// it) as that of a share it validated, acknowledged by the upstream or
+// not: 1 or 0, or `SV2_FFI_ERR_INVALID`.  It remembers the last
+// `SV2_FFI_CLIENT_MAX_SEEN_SHARES` of them, under its current chain tip
+// and the `SV2_FFI_PAST_PREV_HASHES` it left before it.
+//
+// # Safety
+// `ch` must be a live channel and `hash` must point at 32 readable bytes.
+int32_t sv2_ffi_client_extended_channel_is_share_seen(const struct Sv2FfiClientExtendedChannel *ch,
+                                                      const uint8_t *hash);
+
+// How many shares the channel counted as rejected with the error code at
+// `code` (`len` bytes of UTF-8; `SV2_FFI_ERR_INVALID` otherwise), written
+// to `*out`; 0 for a code it never counted.  A code the crate has no name
+// for was counted under "unknown", and is found there.
+//
+// # Safety
+// `ch` must be a live channel, `code` must point at `len` readable bytes
+// and `out` must be writable.
+int32_t sv2_ffi_client_extended_channel_rejected_shares_error_count(const struct Sv2FfiClientExtendedChannel *ch,
+                                                                    const uint8_t *code,
+                                                                    uint32_t len,
+                                                                    uint32_t *out);
+
+// The error codes the channel counted rejected shares under, one a call:
+// the code at position `index`, in alphabetical order, is written to
+// `code_out` (capacity `cap`) and its count to `*count`.  Returns the
+// length of the code, `SV2_FFI_ERR_OVERFLOW` when it does not fit, or
+// `SV2_FFI_ERR_INVALID` for an `index` past the last code, which is how a
+// caller that starts at 0 knows it has them all.
+//
+// # Safety
+// `ch` must be a live channel, `code_out` must point at `cap` writable
+// bytes and `count` must be writable.
+int32_t sv2_ffi_client_extended_channel_rejected_shares(const struct Sv2FfiClientExtendedChannel *ch,
+                                                        uint32_t index,
+                                                        uint8_t *code_out,
+                                                        uint32_t cap,
+                                                        uint32_t *count);
+
 // Create a client group channel with the given `group_channel_id`.
 // Free with `sv2_ffi_client_group_channel_free()`.
 struct Sv2FfiClientGroupChannel *sv2_ffi_client_group_channel_new(uint32_t group_channel_id);
@@ -1939,6 +2030,47 @@ int32_t sv2_ffi_client_standard_channel_stale_job_ids(const struct Sv2FfiClientS
                                                       uint32_t cap,
                                                       uint32_t *needed);
 
+// Whether the channel remembers `hash` (32 bytes: the double SHA-256 of a
+// block header, as `sv2_ffi_client_standard_channel_validate_share()` writes
+// it) as that of a share it validated, acknowledged by the upstream or
+// not: 1 or 0, or `SV2_FFI_ERR_INVALID`.  It remembers the last
+// `SV2_FFI_CLIENT_MAX_SEEN_SHARES` of them, under its current chain tip
+// and the `SV2_FFI_PAST_PREV_HASHES` it left before it.
+//
+// # Safety
+// `ch` must be a live channel and `hash` must point at 32 readable bytes.
+int32_t sv2_ffi_client_standard_channel_is_share_seen(const struct Sv2FfiClientStandardChannel *ch,
+                                                      const uint8_t *hash);
+
+// How many shares the channel counted as rejected with the error code at
+// `code` (`len` bytes of UTF-8; `SV2_FFI_ERR_INVALID` otherwise), written
+// to `*out`; 0 for a code it never counted.  A code the crate has no name
+// for was counted under "unknown", and is found there.
+//
+// # Safety
+// `ch` must be a live channel, `code` must point at `len` readable bytes
+// and `out` must be writable.
+int32_t sv2_ffi_client_standard_channel_rejected_shares_error_count(const struct Sv2FfiClientStandardChannel *ch,
+                                                                    const uint8_t *code,
+                                                                    uint32_t len,
+                                                                    uint32_t *out);
+
+// The error codes the channel counted rejected shares under, one a call:
+// the code at position `index`, in alphabetical order, is written to
+// `code_out` (capacity `cap`) and its count to `*count`.  Returns the
+// length of the code, `SV2_FFI_ERR_OVERFLOW` when it does not fit, or
+// `SV2_FFI_ERR_INVALID` for an `index` past the last code, which is how a
+// caller that starts at 0 knows it has them all.
+//
+// # Safety
+// `ch` must be a live channel, `code_out` must point at `cap` writable
+// bytes and `count` must be writable.
+int32_t sv2_ffi_client_standard_channel_rejected_shares(const struct Sv2FfiClientStandardChannel *ch,
+                                                        uint32_t index,
+                                                        uint8_t *code_out,
+                                                        uint32_t cap,
+                                                        uint32_t *count);
+
 // Create an allocator for extranonces of `total_extranonce_len` bytes
 // (at most 32) that start with the `local_prefix_len` bytes at
 // `local_prefix` and have room for `max_channels` channels: the open ones
@@ -1970,6 +2102,23 @@ struct Sv2FfiExtranonceAllocator *sv2_ffi_extranonce_allocator_new(const uint8_t
                                                                    uint32_t max_channels,
                                                                    uint8_t random_len,
                                                                    const uint8_t *seed);
+
+// As `sv2_ffi_extranonce_allocator_new()`, for a proxy: every prefix
+// starts with the `upstream_prefix_len` bytes at `upstream_prefix`, the
+// ones the proxy's own upstream assigned it, and `total_extranonce_len`
+// counts them.  `local_prefix` follows them.
+//
+// # Safety
+// As `sv2_ffi_extranonce_allocator_new()`; `upstream_prefix` must point at
+// `upstream_prefix_len` readable bytes, or be NULL when that is 0.
+struct Sv2FfiExtranonceAllocator *sv2_ffi_extranonce_allocator_new_from_upstream_prefix(const uint8_t *upstream_prefix,
+                                                                                        uint32_t upstream_prefix_len,
+                                                                                        const uint8_t *local_prefix,
+                                                                                        uint32_t local_prefix_len,
+                                                                                        uint8_t total_extranonce_len,
+                                                                                        uint32_t max_channels,
+                                                                                        uint8_t random_len,
+                                                                                        const uint8_t *seed);
 
 // # Safety
 // `a` must be NULL or a pointer from `sv2_ffi_extranonce_allocator_new()`,
@@ -2031,6 +2180,91 @@ int32_t sv2_ffi_extranonce_allocator_reserved_count(const struct Sv2FfiExtranonc
 // # Safety
 // `a` must be a live allocator.
 int32_t sv2_ffi_extranonce_allocator_random_len(const struct Sv2FfiExtranonceAllocator *a);
+
+// The number of prefixes held by a channel, written to `*out`.
+//
+// # Safety
+// `a` must be a live allocator and `out` must be writable.
+int32_t sv2_ffi_extranonce_allocator_allocated_count(const struct Sv2FfiExtranonceAllocator *a,
+                                                     uint32_t *out);
+
+// The `max_channels` the allocator was created with, written to `*out`.
+//
+// # Safety
+// `a` must be a live allocator and `out` must be writable.
+int32_t sv2_ffi_extranonce_allocator_max_channels(const struct Sv2FfiExtranonceAllocator *a,
+                                                  uint32_t *out);
+
+// The whole extranonce length the allocator works with, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `a` must be a live allocator.
+int32_t sv2_ffi_extranonce_allocator_total_extranonce_len(const struct Sv2FfiExtranonceAllocator *a);
+
+// The length of the prefix of an extended channel: the upstream's bytes,
+// the local prefix, the index and the random bytes, or
+// `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `a` must be a live allocator.
+int32_t sv2_ffi_extranonce_allocator_full_prefix_len(const struct Sv2FfiExtranonceAllocator *a);
+
+// The bytes of a prefix the allocator uses for its index, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `a` must be a live allocator.
+int32_t sv2_ffi_extranonce_allocator_local_index_len(const struct Sv2FfiExtranonceAllocator *a);
+
+// The length of the local prefix, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `a` must be a live allocator.
+int32_t sv2_ffi_extranonce_allocator_local_prefix_len(const struct Sv2FfiExtranonceAllocator *a);
+
+// The length of the upstream's part of every prefix, 0 for an allocator
+// without one, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `a` must be a live allocator.
+int32_t sv2_ffi_extranonce_allocator_upstream_prefix_len(const struct Sv2FfiExtranonceAllocator *a);
+
+// The local prefix the allocator was created with, written to `out`
+// (capacity `cap`).  Returns their number, or `SV2_FFI_ERR_OVERFLOW`.
+//
+// # Safety
+// `a` must be a live allocator and `out` must point at `cap` writable
+// bytes.
+int32_t sv2_ffi_extranonce_allocator_local_prefix(const struct Sv2FfiExtranonceAllocator *a,
+                                                  uint8_t *out,
+                                                  uint32_t cap);
+
+// The upstream's part of every prefix, written to `out` (capacity `cap`).
+// Returns their number, or `SV2_FFI_ERR_OVERFLOW`.
+//
+// # Safety
+// `a` must be a live allocator and `out` must point at `cap` writable
+// bytes.
+int32_t sv2_ffi_extranonce_allocator_upstream_prefix(const struct Sv2FfiExtranonceAllocator *a,
+                                                     uint8_t *out,
+                                                     uint32_t cap);
+
+// For a proxy whose own upstream changed its extranonce prefix: from now
+// on every prefix starts with the `len` bytes at `upstream_prefix`.  The
+// local prefix, the index, the random bytes and the rollable size stay as
+// they are, so the whole extranonce grows or shrinks with the upstream's
+// part; `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` leaves the allocator unchanged
+// when it would exceed 32 bytes.  The prefixes already handed out are not
+// touched: each channel is told with its own
+// `_set_upstream_extranonce_prefix()`, a group channel of its new size,
+// and the miners with SetExtranoncePrefix.  Carrying the change through
+// all of them, or not at all, is the caller's.
+//
+// # Safety
+// `a` must be a live allocator and `upstream_prefix` must point at `len`
+// readable bytes, or be NULL when `len` is 0.
+int32_t sv2_ffi_extranonce_allocator_set_upstream_prefix(struct Sv2FfiExtranonceAllocator *a,
+                                                         const uint8_t *upstream_prefix,
+                                                         uint32_t len);
 
 // Open an extended channel with a prefix from `allocator`; the miner rolls
 // the allocator's rollable bytes (`sv2_ffi_extranonce_allocator_rollable_size()`).
@@ -2512,6 +2746,51 @@ int32_t sv2_ffi_extended_channel_on_set_custom_mining_job(struct Sv2FfiExtendedC
 int32_t sv2_ffi_extended_channel_on_group_channel_job(struct Sv2FfiExtendedChannel *ch,
                                                       const struct Sv2FfiGroupChannel *group,
                                                       uint32_t job_id);
+
+// Whether the channel remembers `hash` (32 bytes: the double SHA-256 of a
+// block header, as `sv2_ffi_extended_channel_validate_share()` writes it) as that of a share
+// it accepted under its current chain tip: 1 or 0, or
+// `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel and `hash` must point at 32 readable bytes.
+int32_t sv2_ffi_extended_channel_is_share_seen(const struct Sv2FfiExtendedChannel *ch,
+                                               const uint8_t *hash);
+
+// How many shares the channel counted as rejected with the error code at
+// `code` (`len` bytes of UTF-8), written to `*out`; 0 for a code it never
+// counted.
+//
+// # Safety
+// `ch` must be a live channel, `code` must point at `len` readable bytes
+// and `out` must be writable.
+int32_t sv2_ffi_extended_channel_rejected_shares_error_count(const struct Sv2FfiExtendedChannel *ch,
+                                                             const uint8_t *code,
+                                                             uint32_t len,
+                                                             uint32_t *out);
+
+// The error codes the channel counted rejected shares under, one a call:
+// the code at position `index`, in alphabetical order, is written to
+// `code_out` (capacity `cap`) and its count to `*count`.  Returns the
+// length of the code, `SV2_FFI_ERR_OVERFLOW` when it does not fit, or
+// `SV2_FFI_ERR_INVALID` for an `index` past the last code, which is how a
+// caller that starts at 0 knows it has them all.
+//
+// # Safety
+// `ch` must be a live channel, `code_out` must point at `cap` writable
+// bytes and `count` must be writable.
+int32_t sv2_ffi_extended_channel_rejected_shares(const struct Sv2FfiExtendedChannel *ch,
+                                                 uint32_t index,
+                                                 uint8_t *code_out,
+                                                 uint32_t cap,
+                                                 uint32_t *count);
+
+// Whether the channel's seen-shares budget is spent, so that its next
+// share is `SV2_FFI_ERR_SHARE_BUDGET`: 1 or 0, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_extended_channel_seen_shares_budget_exhausted(const struct Sv2FfiExtendedChannel *ch);
 
 // Create a group channel for channels whose whole extranonce is
 // `full_extranonce_size` bytes, as a pool does.  `version_rolling_allowed`
@@ -3097,6 +3376,268 @@ int32_t sv2_ffi_standard_channel_on_set_new_prev_hash(struct Sv2FfiStandardChann
 int32_t sv2_ffi_standard_channel_on_group_channel_job(struct Sv2FfiStandardChannel *ch,
                                                       const struct Sv2FfiGroupChannel *group,
                                                       uint32_t job_id);
+
+// Whether the channel remembers `hash` (32 bytes: the double SHA-256 of a
+// block header, as `sv2_ffi_standard_channel_validate_share()` writes it) as that of a share
+// it accepted under its current chain tip: 1 or 0, or
+// `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel and `hash` must point at 32 readable bytes.
+int32_t sv2_ffi_standard_channel_is_share_seen(const struct Sv2FfiStandardChannel *ch,
+                                               const uint8_t *hash);
+
+// How many shares the channel counted as rejected with the error code at
+// `code` (`len` bytes of UTF-8), written to `*out`; 0 for a code it never
+// counted.
+//
+// # Safety
+// `ch` must be a live channel, `code` must point at `len` readable bytes
+// and `out` must be writable.
+int32_t sv2_ffi_standard_channel_rejected_shares_error_count(const struct Sv2FfiStandardChannel *ch,
+                                                             const uint8_t *code,
+                                                             uint32_t len,
+                                                             uint32_t *out);
+
+// The error codes the channel counted rejected shares under, one a call:
+// the code at position `index`, in alphabetical order, is written to
+// `code_out` (capacity `cap`) and its count to `*count`.  Returns the
+// length of the code, `SV2_FFI_ERR_OVERFLOW` when it does not fit, or
+// `SV2_FFI_ERR_INVALID` for an `index` past the last code, which is how a
+// caller that starts at 0 knows it has them all.
+//
+// # Safety
+// `ch` must be a live channel, `code_out` must point at `cap` writable
+// bytes and `count` must be writable.
+int32_t sv2_ffi_standard_channel_rejected_shares(const struct Sv2FfiStandardChannel *ch,
+                                                 uint32_t index,
+                                                 uint8_t *code_out,
+                                                 uint32_t cap,
+                                                 uint32_t *count);
+
+// Whether the channel's seen-shares budget is spent, so that its next
+// share is `SV2_FFI_ERR_SHARE_BUDGET`: 1 or 0, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_standard_channel_seen_shares_budget_exhausted(const struct Sv2FfiStandardChannel *ch);
+
+// The accepted-share hashes a server channel opened with
+// `expected_shares_per_minute` remembers before it refuses shares with
+// `SV2_FFI_ERR_SHARE_BUDGET`; 0 if the library panicked.
+uint32_t sv2_ffi_seen_shares_budget(double expected_shares_per_minute);
+
+// The bytes of an extranonce prefix an allocator of `max_channels`
+// channels uses for its index; 0 if the library panicked.
+uint8_t sv2_ffi_extranonce_bytes_needed(uint32_t max_channels);
+
+// The target at which a miner of `hashrate` (hashes per second) finds
+// `shares_per_minute` shares, written to `out` (32 bytes, as on the wire).
+// `SV2_FFI_ERR_CH_NOMINAL_HASHRATE` for a pair that gives none: a negative
+// or not finite hashrate, or a share rate that is not positive or not
+// finite.
+//
+// # Safety
+// `out` must point at 32 writable bytes.
+int32_t sv2_ffi_hash_rate_to_target(double hashrate, double shares_per_minute, uint8_t *out);
+
+// The hashrate (hashes per second) at which a miner finds
+// `shares_per_minute` shares at `target` (32 bytes, as on the wire),
+// written to `*out`.  `SV2_FFI_ERR_CH_NOMINAL_HASHRATE` for a pair that
+// gives none: a zero target, the highest target there is (all bytes
+// 0xff), a share rate that is zero, negative, not a number or too high
+// for the target, or a hashrate that does not fit.
+//
+// # Safety
+// `target` must point at 32 readable bytes and `out` must be writable.
+int32_t sv2_ffi_hash_rate_from_target(const uint8_t *target, double shares_per_minute, double *out);
+
+// The merkle root of a job: of the coinbase made of `prefix`, `extranonce`
+// and `suffix`, and of the `path_count` hashes at `path_hashes` (32 bytes each,
+// back to back), written to `out` (32 bytes).  The bytes have to be a
+// coinbase transaction, with one input that spends no output:
+// `SV2_FFI_ERR_CH_COINBASE` otherwise.
+//
+// # Safety
+// `prefix`, `suffix` and `extranonce` must each point at as many readable
+// bytes as the length next to them says (or be NULL for 0), `path_hashes` at
+// `path_count` hashes, and `out` at 32 writable bytes.
+int32_t sv2_ffi_merkle_root_from_path(const uint8_t *prefix,
+                                      uint32_t prefix_len,
+                                      const uint8_t *suffix,
+                                      uint32_t suffix_len,
+                                      const uint8_t *extranonce,
+                                      uint32_t extranonce_len,
+                                      const uint8_t *path_hashes,
+                                      uint32_t path_count,
+                                      uint8_t *out);
+
+// The merkle root of the coinbase whose transaction id is `coinbase_id`
+// (32 bytes) and of the `path_count` hashes at `path_hashes` (32 bytes each, back
+// to back), written to `out` (32 bytes).  With no hash it is the id.
+//
+// # Safety
+// `coinbase_id` must point at 32 readable bytes, `path_hashes` at `path_count`
+// hashes (or be NULL for none), and `out` at 32 writable bytes.
+int32_t sv2_ffi_merkle_root_from_coinbase_id(const uint8_t *coinbase_id,
+                                             const uint8_t *path_hashes,
+                                             uint32_t path_count,
+                                             uint8_t *out);
+
+// Strip the BIP141 marker, flag and witness from a coinbase given as the
+// bytes before and after its extranonce.  Returns 1 with the stripped
+// bytes in `prefix_out` and `suffix_out` and their lengths in
+// `*prefix_out_len` and `*suffix_out_len`; 0 when the coinbase carries no
+// BIP141 data, with both lengths 0 and the buffers untouched;
+// `SV2_FFI_ERR_OVERFLOW` when an output buffer is too short, with the
+// lengths needed; and `SV2_FFI_ERR_CH_COINBASE` for a prefix shorter than
+// 6 bytes, with or without BIP141 data, and for a coinbase whose BIP141
+// data is not what a coinbase has (a flag other than 1, a number of
+// inputs other than one, a witness that is not one item of 32 bytes, a
+// suffix too short for it).  `prefix_out` may be `prefix`, and
+// `suffix_out` may be `suffix`: the coinbase is then stripped in place.
+//
+// # Safety
+// `prefix` and `suffix` must point at `prefix_len` and `suffix_len`
+// readable bytes, `prefix_out` and `suffix_out` at `prefix_cap` and
+// `suffix_cap` writable bytes (or be NULL for 0), and the two length
+// pointers must be writable.  The two output buffers must not overlap
+// each other, an output buffer must not overlap the input of the other,
+// and the two length pointers must not be one.
+int32_t sv2_ffi_try_strip_bip141(const uint8_t *prefix,
+                                 uint32_t prefix_len,
+                                 const uint8_t *suffix,
+                                 uint32_t suffix_len,
+                                 uint8_t *prefix_out,
+                                 uint32_t prefix_cap,
+                                 uint32_t *prefix_out_len,
+                                 uint8_t *suffix_out,
+                                 uint32_t suffix_cap,
+                                 uint32_t *suffix_out_len);
+
+// Check coinbase outputs in their consensus serialization, their count
+// first, as SetCustomMiningJob carries them and as
+// `sv2_ffi_extended_channel_on_new_template()` takes the reward outputs.
+// Writes how many there are to `*count`, and each to `out` (capacity `cap`
+// records) when that is not NULL, its script pointing into `outputs`;
+// `SV2_FFI_ERR_OVERFLOW` when `cap` is short of the count, with nothing
+// written to `out`.  `SV2_FFI_ERR_CH_COINBASE` for bytes that are not that.
+//
+// # Safety
+// `outputs` must point at `len` readable bytes, `out` must be NULL or
+// point at `cap` writable records, and `count` must be writable.
+int32_t sv2_ffi_deserialize_outputs(const uint8_t *outputs,
+                                    uint32_t len,
+                                    struct Sv2FfiTxOut *out,
+                                    uint32_t cap,
+                                    uint32_t *count);
+
+// Check the `coinbase_tx_outputs` of a NewTemplate, which are
+// `coinbase_tx_outputs_count` outputs back to back without a count before
+// them.  Each is written to `out` (capacity `cap` records) when that is
+// not NULL, its script pointing into `outputs`; `SV2_FFI_ERR_OVERFLOW`
+// when `cap` is short of the count.  `SV2_FFI_ERR_CH_COINBASE` for bytes
+// that do not hold that many.
+//
+// # Safety
+// `outputs` must point at `len` readable bytes, and `out` must be NULL or
+// point at `cap` writable records.
+int32_t sv2_ffi_deserialize_template_outputs(const uint8_t *outputs,
+                                             uint32_t len,
+                                             uint32_t coinbase_tx_outputs_count,
+                                             struct Sv2FfiTxOut *out,
+                                             uint32_t cap);
+
+// Set the floor of a vardiff state, which the crate leaves open to
+// change.  The value is stored as given, and
+// `sv2_ffi_vardiff_min_allowed_hashrate()` reads it back; for one that is
+// not positive and finite, `sv2_ffi_vardiff_try_vardiff()` uses the
+// crate's default in its place.
+//
+// # Safety
+// `v` must be a live vardiff state.
+int32_t sv2_ffi_vardiff_set_min_allowed_hashrate(struct Sv2FfiVardiff *v,
+                                                 float min_allowed_hashrate);
+
+// Create a vardiff state.  `min_allowed_hashrate` is the floor it never
+// estimates below; one that is not positive and finite gives the crate's
+// default (1 hash per second).  Returns NULL when the system clock cannot be read.  Free with
+// `sv2_ffi_vardiff_free()`.
+struct Sv2FfiVardiff *sv2_ffi_vardiff_new(float min_allowed_hashrate);
+
+// Free a vardiff state.
+//
+// # Safety
+// `v` must be NULL or a pointer from `sv2_ffi_vardiff_new()`, not freed
+// before.
+void sv2_ffi_vardiff_free(struct Sv2FfiVardiff *v);
+
+// Count one more share, as a server does for each share it accepts.  The
+// crate adds one to a `u32` without a check: past `UINT32_MAX`, which
+// `sv2_ffi_vardiff_set_shares_since_last_update()` can bring near, the
+// counter wraps to 0, or the call is `SV2_FFI_ERR_INTERNAL` in a build
+// with overflow checks.
+//
+// # Safety
+// `v` must be a live vardiff state.
+int32_t sv2_ffi_vardiff_increment_shares(struct Sv2FfiVardiff *v);
+
+// The shares counted since the last adjustment, written to `*out`.
+//
+// # Safety
+// `v` must be a live vardiff state and `out` must be writable.
+int32_t sv2_ffi_vardiff_shares_since_last_update(const struct Sv2FfiVardiff *v, uint32_t *out);
+
+// Set the shares counted since the last adjustment.
+//
+// # Safety
+// `v` must be a live vardiff state.
+int32_t sv2_ffi_vardiff_set_shares_since_last_update(struct Sv2FfiVardiff *v, uint32_t shares);
+
+// When the last adjustment was (unix seconds), written to `*out`.
+//
+// # Safety
+// `v` must be a live vardiff state and `out` must be writable.
+int32_t sv2_ffi_vardiff_last_update_timestamp(const struct Sv2FfiVardiff *v, uint64_t *out);
+
+// Set when the last adjustment was (unix seconds).
+//
+// # Safety
+// `v` must be a live vardiff state.
+int32_t sv2_ffi_vardiff_set_timestamp_of_last_update(struct Sv2FfiVardiff *v, uint64_t timestamp);
+
+// Start a new cycle: no shares counted, from the system clock's now.
+// `SV2_FFI_ERR_CH_OTHER` when the clock cannot be read.
+//
+// # Safety
+// `v` must be a live vardiff state.
+int32_t sv2_ffi_vardiff_reset_counter(struct Sv2FfiVardiff *v);
+
+// The floor the state never estimates below (hashes per second), written
+// to `*out`.
+//
+// # Safety
+// `v` must be a live vardiff state and `out` must be writable.
+int32_t sv2_ffi_vardiff_min_allowed_hashrate(const struct Sv2FfiVardiff *v, float *out);
+
+// Look at the shares counted since the last adjustment for a channel of
+// nominal `hashrate` at `target` (32 bytes, as on the wire), which aims at
+// `shares_per_minute`.  Returns 1 with a new hashrate estimate in
+// `*new_hashrate` when the crate adjusts, for the caller to derive the
+// channel's next target from, the counter reset and the time of the last
+// adjustment set to now; 0 when it leaves the channel as it is, which is
+// always so within 15 seconds of the last adjustment, and also when the
+// system clock is behind that time, which resets the counter and the
+// time; and `SV2_FFI_ERR_CH_OTHER` when it cannot tell.
+//
+// # Safety
+// `v` must be a live vardiff state, `target` must point at 32 readable
+// bytes and `new_hashrate` must be writable.
+int32_t sv2_ffi_vardiff_try_vardiff(struct Sv2FfiVardiff *v,
+                                    float hashrate,
+                                    const uint8_t *target,
+                                    float shares_per_minute,
+                                    float *new_hashrate);
 
 // Create a responder that presents the static key `static_sk` (32 bytes)
 // and `certificate` (`SV2_FFI_CERTIFICATE_SIZE` bytes, from

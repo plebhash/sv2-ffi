@@ -1,6 +1,7 @@
 //! A standard client channel:
 //! `channels_sv2::client::standard::StandardChannel`.
 
+use bitcoin::hashes::Hash as _;
 use channels_sv2::chain_tip::ChainTip;
 use channels_sv2::client::error::StandardChannelError;
 use channels_sv2::client::standard::{StandardChannel, StandardJob};
@@ -20,7 +21,7 @@ use crate::ffi::{guard, input, obj, obj_mut, output, ret};
 use crate::messages::{
     Sv2FfiNewExtendedMiningJob, Sv2FfiNewMiningJob, Sv2FfiSetNewPrevHashMining, Sv2FfiSubmitSharesStandard,
 };
-use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
+use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
 
 /// One client standard channel.  Opaque to C.
 pub struct Sv2FfiClientStandardChannel {
@@ -759,6 +760,92 @@ pub unsafe extern "C" fn sv2_ffi_client_standard_channel_stale_job_ids(
                     needed,
                 )
             }
+        })())
+    })
+}
+
+/// Whether the channel remembers `hash` (32 bytes: the double SHA-256 of a
+/// block header, as `sv2_ffi_client_standard_channel_validate_share()` writes
+/// it) as that of a share it validated, acknowledged by the upstream or
+/// not: 1 or 0, or `SV2_FFI_ERR_INVALID`.  It remembers the last
+/// `SV2_FFI_CLIENT_MAX_SEEN_SHARES` of them, under its current chain tip
+/// and the `SV2_FFI_PAST_PREV_HASHES` it left before it.
+///
+/// # Safety
+/// `ch` must be a live channel and `hash` must point at 32 readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_standard_channel_is_share_seen(
+    ch: *const Sv2FfiClientStandardChannel,
+    hash: *const u8,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, hash) = unsafe { (obj(ch)?, input(hash, 32)?) };
+            let hash: [u8; 32] = hash.try_into().map_err(|_| SV2_FFI_ERR_INVALID)?;
+            let hash = bitcoin::hashes::sha256d::Hash::from_byte_array(hash);
+            Ok(ch.inner.get_share_accounting().is_share_seen(hash) as i32)
+        })())
+    })
+}
+
+/// How many shares the channel counted as rejected with the error code at
+/// `code` (`len` bytes of UTF-8; `SV2_FFI_ERR_INVALID` otherwise), written
+/// to `*out`; 0 for a code it never counted.  A code the crate has no name
+/// for was counted under "unknown", and is found there.
+///
+/// # Safety
+/// `ch` must be a live channel, `code` must point at `len` readable bytes
+/// and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_standard_channel_rejected_shares_error_count(
+    ch: *const Sv2FfiClientStandardChannel,
+    code: *const u8,
+    len: u32,
+    out: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, code, out) = unsafe { (obj(ch)?, input(code, len as usize)?, obj_mut(out)?) };
+            let code = core::str::from_utf8(code).map_err(|_| SV2_FFI_ERR_INVALID)?;
+            *out = ch.inner.get_share_accounting().get_rejected_shares_error_count(code);
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The error codes the channel counted rejected shares under, one a call:
+/// the code at position `index`, in alphabetical order, is written to
+/// `code_out` (capacity `cap`) and its count to `*count`.  Returns the
+/// length of the code, `SV2_FFI_ERR_OVERFLOW` when it does not fit, or
+/// `SV2_FFI_ERR_INVALID` for an `index` past the last code, which is how a
+/// caller that starts at 0 knows it has them all.
+///
+/// # Safety
+/// `ch` must be a live channel, `code_out` must point at `cap` writable
+/// bytes and `count` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_standard_channel_rejected_shares(
+    ch: *const Sv2FfiClientStandardChannel,
+    index: u32,
+    code_out: *mut u8,
+    cap: u32,
+    count: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out, count) = unsafe { (obj(ch)?, output(code_out, cap as usize)?, obj_mut(count)?) };
+            let mut all: Vec<(&str, u32)> = ch.inner.get_share_accounting().get_rejected_shares().collect();
+            all.sort_unstable();
+            let (code, n) = *all.get(index as usize).ok_or(SV2_FFI_ERR_INVALID)?;
+            if code.len() > out.len() {
+                return Err(SV2_FFI_ERR_OVERFLOW);
+            }
+            out[..code.len()].copy_from_slice(code.as_bytes());
+            *count = n;
+            Ok(code.len() as i32)
         })())
     })
 }
