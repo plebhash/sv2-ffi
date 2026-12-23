@@ -891,6 +891,17 @@ typedef struct Sv2FfiPrebuiltJob {
   struct Sv2FfiBytes merkle_path;
 } Sv2FfiPrebuiltJob;
 
+// What `_validate_share()` tells of a block besides its hash and its
+// coinbase.
+typedef struct Sv2FfiBlockFound {
+  // False for a share that is no block, and for a block on a job that
+  // was not built from a template (a custom or a prebuilt job)
+  bool has_template_id;
+  // The `template_id` of the NewTemplate the block's job was built
+  // from: the one SubmitSolution carries
+  uint64_t template_id;
+} Sv2FfiBlockFound;
+
 // A channel's share accounting, as the crate keeps it on every share it
 // validates (`channels_sv2::server::share_accounting::ShareAccounting`).
 // The `last_*` fields are what a SubmitShares.Success carries:
@@ -2699,7 +2710,9 @@ int32_t sv2_ffi_extended_channel_set_target(struct Sv2FfiExtendedChannel *ch,
 // `ch` must be a live channel and `out` must point at 32 writable bytes.
 int32_t sv2_ffi_extended_channel_target(const struct Sv2FfiExtendedChannel *ch, uint8_t *out);
 
-// UpdateChannel: the new nominal hashrate and `max_target`.  The crate
+// UpdateChannel: the new nominal hashrate and `max_target`, or a NULL
+// `max_target` for a hashrate the server's own vardiff estimated, which
+// keeps the `max_target` the channel has.  The crate
 // derives the channel's target from them, at or below `max_target`
 // (`sv2_ffi_extended_channel_target()`), or the easier of that and the
 // upstream target while one is set
@@ -2708,8 +2721,8 @@ int32_t sv2_ffi_extended_channel_target(const struct Sv2FfiExtendedChannel *ch, 
 // target above `max_target` is refused.
 //
 // # Safety
-// `ch` must be a live channel and `max_target` must point at 32 readable
-// bytes.
+// `ch` must be a live channel and `max_target` must be NULL or point at
+// 32 readable bytes.
 int32_t sv2_ffi_extended_channel_update(struct Sv2FfiExtendedChannel *ch,
                                         float nominal_hash_rate,
                                         const uint8_t *max_target);
@@ -2783,23 +2796,24 @@ int32_t sv2_ffi_extended_channel_activate_job(struct Sv2FfiExtendedChannel *ch,
 // `coinbase` only when that length is at most `coinbase_cap`; otherwise
 // `*coinbase_len` is above `coinbase_cap` and `coinbase` is untouched.
 // The same share sent again is a duplicate, so size `coinbase` before:
-// the lengths of those two fields plus 32 always fit.  The id of the
-// template the block's job was built from is in the job's record
-// (`sv2_ffi_extended_channel_active_job()`, `_past_job()`).  For anything
+// the lengths of those two fields plus 32 always fit.  For anything
 // but a block `*coinbase_len` is 0.  Pass NULL, 0, NULL to skip the
-// coinbase.
+// coinbase.  `*block` (NULL to skip) gets the id of the template the
+// block's job was built from, the one SubmitSolution carries, and no id
+// for a job built from anything else or a share that is no block.
 //
 // # Safety
 // `ch` must be a live channel, `share` must point at a record whose
 // `extranonce` describes readable memory, `hash` must point at 32
 // writable bytes, `coinbase` must be NULL or point at `coinbase_cap`
-// writable bytes, and `coinbase_len` must be NULL or writable.
+// writable bytes, and `coinbase_len` and `block` must be NULL or writable.
 int32_t sv2_ffi_extended_channel_validate_share(struct Sv2FfiExtendedChannel *ch,
                                                 const struct Sv2FfiSubmitSharesExtended *share,
                                                 uint8_t *hash,
                                                 uint8_t *coinbase,
                                                 uint32_t coinbase_cap,
-                                                uint32_t *coinbase_len);
+                                                uint32_t *coinbase_len,
+                                                struct Sv2FfiBlockFound *block);
 
 // The channel's share accounting, as the crate updates it on every share
 // it validates, written to `*out`.  After `SV2_FFI_SHARE_VALID`, a true
@@ -3622,24 +3636,23 @@ int32_t sv2_ffi_standard_channel_target(const struct Sv2FfiStandardChannel *ch, 
 // As `sv2_ffi_extended_channel_update()`.
 //
 // # Safety
-// `ch` must be a live channel and `max_target` must point at 32 readable
-// bytes.
+// `ch` must be a live channel and `max_target` must be NULL or point at
+// 32 readable bytes.
 int32_t sv2_ffi_standard_channel_update(struct Sv2FfiStandardChannel *ch,
                                         float nominal_hash_rate,
                                         const uint8_t *max_target);
 
-// As `sv2_ffi_extended_channel_prebuilt_job()`, with the merkle root of
-// the job's NewMiningJob, computed by the crate from the bytes and the
-// channel's extranonce, written to `merkle_root` (32 bytes).
+// As `sv2_ffi_extended_channel_prebuilt_job()`.  The merkle root of the
+// job's NewMiningJob, which the crate computes from the bytes and the
+// channel's extranonce, is in the job's record
+// (`sv2_ffi_standard_channel_future_job()`, `_active_job()`).
 //
 // # Safety
 // `ch` must be a live channel, `job` must point at a record whose byte
-// fields describe readable memory, `job_id` must be writable and
-// `merkle_root` must point at 32 writable bytes.
+// fields describe readable memory, and `job_id` must be writable.
 int32_t sv2_ffi_standard_channel_prebuilt_job(struct Sv2FfiStandardChannel *ch,
                                               const struct Sv2FfiPrebuiltJob *job,
-                                              uint32_t *job_id,
-                                              uint8_t *merkle_root);
+                                              uint32_t *job_id);
 
 // As `sv2_ffi_extended_channel_job_target()`.
 //
@@ -3666,14 +3679,15 @@ int32_t sv2_ffi_standard_channel_activate_job(struct Sv2FfiStandardChannel *ch,
 // # Safety
 // `ch` must be a live channel, `share` must be readable, `hash` must
 // point at 32 writable bytes, `coinbase` must be NULL or point at
-// `coinbase_cap` writable bytes, and `coinbase_len` must be NULL or
-// writable.
+// `coinbase_cap` writable bytes, and `coinbase_len` and `block` must be
+// NULL or writable.
 int32_t sv2_ffi_standard_channel_validate_share(struct Sv2FfiStandardChannel *ch,
                                                 const struct Sv2FfiSubmitSharesStandard *share,
                                                 uint8_t *hash,
                                                 uint8_t *coinbase,
                                                 uint32_t coinbase_cap,
-                                                uint32_t *coinbase_len);
+                                                uint32_t *coinbase_len,
+                                                struct Sv2FfiBlockFound *block);
 
 // As `sv2_ffi_extended_channel_share_accounting()`.
 //
@@ -4411,6 +4425,17 @@ int32_t sv2_ffi_noise_try_decode(struct Sv2FfiNoise *n,
                                  uint32_t *consumed,
                                  struct Sv2FfiMessage *out);
 
+// How many bytes the session's decoder is missing from the encrypted
+// header or chunk it is receiving, at most one chunk: what to read from
+// the socket before the next `sv2_ffi_noise_try_decode()` for a read that
+// takes no byte of the frame after.  It changes with every decode.
+// `SV2_FFI_ERR_STATE` before the handshake is done or once the session is
+// over.
+//
+// # Safety
+// `n` must be a live session.
+int32_t sv2_ffi_noise_read_len(const struct Sv2FfiNoise *n);
+
 // Generate a new authority key: a 32 byte secret key and its 32 byte
 // x-only public key, which is what miners pin.  A responder's static key
 // is generated the same way.
@@ -4540,6 +4565,17 @@ int32_t sv2_ffi_plain_try_decode(struct Sv2FfiPlain *p,
                                  uint32_t in_len,
                                  uint32_t *consumed,
                                  struct Sv2FfiMessage *out);
+
+// How many bytes the session's decoder is missing from the header, and
+// once that is whole from the payload, of the frame it is receiving, at
+// most one chunk: what to read from the socket before the
+// next `sv2_ffi_plain_try_decode()` for a read that takes no byte of the
+// frame after.  It changes with every decode.  `SV2_FFI_ERR_STATE` once
+// the session is over.
+//
+// # Safety
+// `p` must be a live session.
+int32_t sv2_ffi_plain_read_len(const struct Sv2FfiPlain *p);
 
 // Whether the `flags` of a mining SetupConnection have REQUIRES_STANDARD_JOBS.
 bool sv2_ffi_has_requires_std_job(uint32_t flags);

@@ -12,7 +12,7 @@ use mining_sv2::SubmitSharesExtendedOwned;
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
 use crate::channels::server::{
     accounting, chain_tip, extended_job_out, hash_out, le_target, origin_custom_job_out, origin_template_out, outputs,
-    prebuilt, share_status, tag, user_identity, Sv2FfiGroupChannel, Sv2FfiServerExtendedJob,
+    prebuilt, share_status, tag, user_identity, Sv2FfiBlockFound, Sv2FfiGroupChannel, Sv2FfiServerExtendedJob,
 };
 use crate::channels::{
     take_allocated, Sv2FfiChannelOpen, Sv2FfiExtranoncePrefix, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
@@ -244,7 +244,9 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_target(ch: *const Sv2FfiExtend
     })
 }
 
-/// UpdateChannel: the new nominal hashrate and `max_target`.  The crate
+/// UpdateChannel: the new nominal hashrate and `max_target`, or a NULL
+/// `max_target` for a hashrate the server's own vardiff estimated, which
+/// keeps the `max_target` the channel has.  The crate
 /// derives the channel's target from them, at or below `max_target`
 /// (`sv2_ffi_extended_channel_target()`), or the easier of that and the
 /// upstream target while one is set
@@ -253,8 +255,8 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_target(ch: *const Sv2FfiExtend
 /// target above `max_target` is refused.
 ///
 /// # Safety
-/// `ch` must be a live channel and `max_target` must point at 32 readable
-/// bytes.
+/// `ch` must be a live channel and `max_target` must be NULL or point at
+/// 32 readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_extended_channel_update(
     ch: *mut Sv2FfiExtendedChannel,
@@ -264,8 +266,14 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_update(
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
             // SAFETY: forwarded to the caller
-            let (ch, t) = unsafe { (obj_mut(ch)?, le_target(max_target)?) };
-            ch.inner.update_channel(nominal_hash_rate, Some(t)).map_err(err)?;
+            let ch = unsafe { obj_mut(ch)? };
+            let max_target = if max_target.is_null() {
+                None
+            } else {
+                // SAFETY: forwarded to the caller
+                Some(unsafe { le_target(max_target)? })
+            };
+            ch.inner.update_channel(nominal_hash_rate, max_target).map_err(err)?;
             Ok(SV2_FFI_OK)
         })())
     })
@@ -377,17 +385,17 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_activate_job(
 /// `coinbase` only when that length is at most `coinbase_cap`; otherwise
 /// `*coinbase_len` is above `coinbase_cap` and `coinbase` is untouched.
 /// The same share sent again is a duplicate, so size `coinbase` before:
-/// the lengths of those two fields plus 32 always fit.  The id of the
-/// template the block's job was built from is in the job's record
-/// (`sv2_ffi_extended_channel_active_job()`, `_past_job()`).  For anything
+/// the lengths of those two fields plus 32 always fit.  For anything
 /// but a block `*coinbase_len` is 0.  Pass NULL, 0, NULL to skip the
-/// coinbase.
+/// coinbase.  `*block` (NULL to skip) gets the id of the template the
+/// block's job was built from, the one SubmitSolution carries, and no id
+/// for a job built from anything else or a share that is no block.
 ///
 /// # Safety
 /// `ch` must be a live channel, `share` must point at a record whose
 /// `extranonce` describes readable memory, `hash` must point at 32
 /// writable bytes, `coinbase` must be NULL or point at `coinbase_cap`
-/// writable bytes, and `coinbase_len` must be NULL or writable.
+/// writable bytes, and `coinbase_len` and `block` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_extended_channel_validate_share(
     ch: *mut Sv2FfiExtendedChannel,
@@ -396,6 +404,7 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_validate_share(
     coinbase: *mut u8,
     coinbase_cap: u32,
     coinbase_len: *mut u32,
+    block: *mut Sv2FfiBlockFound,
 ) -> i32 {
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
@@ -403,6 +412,15 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_validate_share(
             // SAFETY: forwarded to the caller
             if let Some(len) = unsafe { coinbase_len.as_mut() } {
                 *len = 0;
+            }
+            if !block.is_null() {
+                // SAFETY: non-null, and writable as the caller vouches
+                unsafe {
+                    block.write(Sv2FfiBlockFound {
+                        has_template_id: false,
+                        template_id: 0,
+                    })
+                };
             }
             // SAFETY: forwarded to the caller
             let (ch, s, hash) = unsafe { (obj_mut(ch)?, obj(share)?, hash_out(hash)?) };
@@ -426,6 +444,7 @@ pub unsafe extern "C" fn sv2_ffi_extended_channel_validate_share(
                     coinbase,
                     coinbase_cap,
                     coinbase_len,
+                    block,
                 )
             })
         })())

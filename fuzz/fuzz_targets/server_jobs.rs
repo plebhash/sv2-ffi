@@ -424,6 +424,7 @@ fuzz_target!(|data: &[u8]| {
                         buf.as_mut_ptr(),
                         buf.len() as u32,
                         &mut needed,
+                        core::ptr::null_mut(),
                     ));
                     let seen = sv2_ffi_extended_channel_is_share_seen(ext, hash.as_ptr());
                     assert!(seen == 0 || seen == 1);

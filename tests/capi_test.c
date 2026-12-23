@@ -272,6 +272,8 @@ static void test_handshake(void) {
 	consumed = 99;
 	CHECK_EQ(sv2_ffi_noise_try_decode(server, wire, 10, &consumed, &m), SV2_FFI_ERR_STATE);
 	CHECK_EQ(consumed, 0);
+	CHECK_EQ(sv2_ffi_noise_read_len(server), SV2_FFI_ERR_STATE);
+	CHECK_EQ(sv2_ffi_noise_read_len(NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_noise_initiator_step0(server, act1), SV2_FFI_ERR_STATE);
 	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_noise_initiator_step0(miner, act1), SV2_FFI_ERR_STATE);
@@ -411,6 +413,15 @@ static void test_transport_and_messages(void) {
 	consumed = 99;
 	CHECK_EQ(sv2_ffi_noise_try_decode(server, NULL, 0, &consumed, &back), SV2_FFI_NEED_MORE);
 	CHECK_EQ(consumed, 0);
+	// between frames the decoder is missing an encrypted header
+	CHECK_EQ(sv2_ffi_noise_read_len(server), 6 + 16);
+	CHECK_EQ(sv2_ffi_noise_try_decode(server, wire, 3, &consumed, &back), SV2_FFI_NEED_MORE);
+	CHECK_EQ(sv2_ffi_noise_read_len(server), 6 + 16 - 3);
+	CHECK_EQ(sv2_ffi_noise_try_decode(server, wire + 3, 6 + 16 - 3, &consumed, &back), SV2_FFI_ERR_CRYPTO);
+	CHECK_EQ(sv2_ffi_noise_read_len(server), SV2_FFI_ERR_STATE);
+	sv2_ffi_noise_free(server);
+	sv2_ffi_noise_free(miner);
+	CHECK_EQ(handshake(&server, &miner, authority_pk), SV2_FFI_OK);
 	// a NULL argument uses nothing, and *consumed says so
 	consumed = 99;
 	CHECK_EQ(sv2_ffi_noise_try_decode(server, NULL, 10, &consumed, &back), SV2_FFI_ERR_INVALID);
@@ -727,6 +738,20 @@ static int32_t std_rotate(struct Sv2FfiStandardChannel *ch, struct Sv2FfiExtrano
 	return status;
 }
 
+// A prebuilt job for a standard channel, and the merkle root the crate
+// computed for it, which the job's record has.
+static int32_t std_prebuilt(struct Sv2FfiStandardChannel *ch, const Sv2FfiPrebuiltJob *job, uint32_t *job_id,
+                            uint8_t *root) {
+	Sv2FfiServerStandardJob rec;
+	uint8_t buf[512];
+	int32_t r = sv2_ffi_standard_channel_prebuilt_job(ch, job, job_id);
+	if (r != SV2_FFI_OK) return r;
+	r = job->has_ntime_start ? sv2_ffi_standard_channel_active_job(ch, &rec, buf, sizeof(buf), NULL)
+	                         : sv2_ffi_standard_channel_future_job(ch, *job_id, &rec, buf, sizeof(buf), NULL);
+	if (r == SV2_FFI_OK) memcpy(root, rec.merkle_root, 32);
+	return r;
+}
+
 // What a miner does: open a client channel with the prefix bytes of the
 // Success message, here `cli_pfx`.
 static Sv2FfiBytes cli_pfx;
@@ -868,7 +893,11 @@ static void test_channels(void) {
 	CHECK_EQ(sv2_ffi_extended_channel_update(ch, 1.0e9f, easy), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_extended_channel_target(ch, target), SV2_FFI_OK);
 	CHECK(memcmp(target, derived, 32) != 0 && memcmp(target, zero, 32) != 0);
-	CHECK_EQ(sv2_ffi_extended_channel_update(ch, 1.0e9f, NULL), SV2_FFI_ERR_INVALID);
+	// a hashrate of the server's own vardiff keeps the max target
+	CHECK_EQ(sv2_ffi_extended_channel_update(ch, 2.0e9f, NULL), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_extended_channel_requested_max_target(ch, target), SV2_FFI_OK);
+	CHECK(memcmp(target, easy, 32) == 0);
+	CHECK_EQ(sv2_ffi_extended_channel_update(NULL, 1.0e9f, NULL), SV2_FFI_ERR_INVALID);
 	// until a SetTarget of the server's own
 	CHECK_EQ(sv2_ffi_extended_channel_set_target(ch, easy), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_extended_channel_target(ch, target), SV2_FFI_OK);
@@ -903,11 +932,11 @@ static void test_channels(void) {
 	share.extranonce = bytes(extranonce, sizeof(extranonce));
 	// every return sets *coinbase_len, the refusals before the crate too
 	coinbase_len = 99;
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, NULL, coinbase, sizeof(coinbase), &coinbase_len),
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, NULL, coinbase, sizeof(coinbase), &coinbase_len, NULL),
 	         SV2_FFI_ERR_INVALID);
 	CHECK_EQ(coinbase_len, 0);
 	// the all-ones target takes any hash, once
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_SHARE_VALID);
 	CHECK(memcmp(hash, zero, 32) != 0);
 	CHECK_EQ(sv2_ffi_extended_channel_share_accounting(ch, &acc), SV2_FFI_OK);
 	CHECK(acc.should_acknowledge);
@@ -919,20 +948,20 @@ static void test_channels(void) {
 	CHECK_EQ(acc.blocks_found, 0);
 	CHECK(acc.share_work_sum > 0);
 
-	status = sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL);
+	status = sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL, NULL);
 	CHECK_EQ(status, SV2_FFI_ERR_SHARE_DUPLICATE);
 	code = sv2_ffi_channel_error_code(status);
 	CHECK(str_eq(code, "duplicate-share"));
 	share.job_id = job_id + 1;
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL), SV2_FFI_ERR_SHARE_JOB_ID);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_ERR_SHARE_JOB_ID);
 	share.job_id = job_id;
 	share.nonce = 43;
 	share.extranonce = bytes(extranonce, 4);
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL), SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE);
 	// longer than any extranonce can be: the same verdict
 	share.extranonce = bytes(long_extranonce, sizeof(long_extranonce));
 	coinbase_len = 99;
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, coinbase, sizeof(coinbase), &coinbase_len),
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, coinbase, sizeof(coinbase), &coinbase_len, NULL),
 	         SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE);
 	CHECK_EQ(coinbase_len, 0);
 	CHECK_EQ(sv2_ffi_channel_error_code(SV2_FFI_ERR_INTERNAL).len, 0);
@@ -978,7 +1007,10 @@ static void test_channels(void) {
 	// left alone
 	memset(coinbase, 0xee, sizeof(coinbase));
 	for (share.nonce = 100; share.nonce < 200; share.nonce++) {
-		r = sv2_ffi_extended_channel_validate_share(ch, &share, hash, coinbase, 16, &coinbase_len);
+		Sv2FfiBlockFound found = {true, 99};
+		r = sv2_ffi_extended_channel_validate_share(ch, &share, hash, coinbase, 16, &coinbase_len, &found);
+		// a prebuilt job has no template, block or not
+		CHECK(!found.has_template_id && found.template_id == 0);
 		if (r == SV2_FFI_SHARE_BLOCK) break;
 		CHECK_EQ(r, SV2_FFI_SHARE_VALID);
 		CHECK_EQ(coinbase_len, 0);
@@ -989,7 +1021,7 @@ static void test_channels(void) {
 	// with one that fits: the job's bytes around the channel's prefix and
 	// the miner's extranonce
 	for (share.nonce++; share.nonce < 300; share.nonce++) {
-		r = sv2_ffi_extended_channel_validate_share(ch, &share, hash, coinbase, sizeof(coinbase), &coinbase_len);
+		r = sv2_ffi_extended_channel_validate_share(ch, &share, hash, coinbase, sizeof(coinbase), &coinbase_len, NULL);
 		if (r == SV2_FFI_SHARE_BLOCK) break;
 	}
 	CHECK_EQ(r, SV2_FFI_SHARE_BLOCK);
@@ -1549,7 +1581,7 @@ static void test_tip_memory(void) {
 		memcpy(snp.prev_hash, (t), 32);                                                               \
 		CHECK_EQ(sv2_ffi_client_extended_channel_on_new_extended_mining_job(cli, &mj), SV2_FFI_OK);   \
 		CHECK_EQ(sv2_ffi_client_extended_channel_on_set_new_prev_hash(cli, &snp), SV2_FFI_OK);        \
-		CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &job, &job_id, root), SV2_FFI_OK);        \
+		CHECK_EQ(std_prebuilt(std, &job, &job_id, root), SV2_FFI_OK);        \
 		CHECK_EQ(sv2_ffi_standard_channel_activate_job(std, job_id, (t), 0x1d00ffff, 1700000000),     \
 		         SV2_FFI_OK);                                                                         \
 		ss.job_id = job_id;                                                                           \
@@ -1557,8 +1589,8 @@ static void test_tip_memory(void) {
 // what each channel says of its share
 #define SHARES(expected)                                                                              \
 	do {                                                                                              \
-		CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &es, hash, NULL, 0, NULL), (expected)); \
-		CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &ss, hash, NULL, 0, NULL), (expected)); \
+		CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &es, hash, NULL, 0, NULL, NULL), (expected)); \
+		CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &ss, hash, NULL, 0, NULL, NULL), (expected)); \
 		CHECK_EQ(sv2_ffi_client_extended_channel_validate_share(cli, &es, hash), (expected));         \
 	} while (0)
 
@@ -1657,12 +1689,12 @@ static void test_seen_shares_bounds(void) {
 		         SV2_FFI_OK);
 		share.job_id = job_id;
 		for (share.nonce = 0; share.nonce < BOUND / 2; share.nonce++)
-			if (sv2_ffi_extended_channel_validate_share(srv, &share, hash, NULL, 0, NULL) == SV2_FFI_SHARE_VALID)
+			if (sv2_ffi_extended_channel_validate_share(srv, &share, hash, NULL, 0, NULL, NULL) == SV2_FFI_SHARE_VALID)
 				accepted++;
 	}
 	CHECK_EQ(accepted, BOUND);
 	share.nonce = BOUND;
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(srv, &share, hash, NULL, 0, NULL), SV2_FFI_ERR_SHARE_BUDGET);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(srv, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_ERR_SHARE_BUDGET);
 
 	// client: a share of tip A, as many shares of tip B as the queue holds,
 	// and back on A, which the channel remembers, the share is new again
@@ -1936,7 +1968,7 @@ static void test_template_jobs(void) {
 	share.ntime = 1700000001;
 	share.version = 0x20000000;
 	share.extranonce = bytes(extranonce, sizeof(extranonce));
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &share, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_SHARE_VALID);
 	CHECK_EQ(sv2_ffi_standard_channel_active_job(std, &sjob, buf, sizeof(buf), &needed), SV2_FFI_OK);
 	CHECK_EQ(sjob.origin, SV2_FFI_JOB_ORIGIN_TEMPLATE);
 	CHECK(sjob.has_template_id && sjob.template_id == 1 && sjob.has_ntime_start);
@@ -2524,8 +2556,8 @@ static void test_utilities(void) {
 	share.ntime = 1700000001;
 	share.version = 0x20000000;
 	share.extranonce = bytes(extranonce, sizeof(extranonce));
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, other, NULL, 0, NULL), SV2_FFI_ERR_SHARE_DUPLICATE);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ch, &share, other, NULL, 0, NULL, NULL), SV2_FFI_ERR_SHARE_DUPLICATE);
 	CHECK_EQ(sv2_ffi_extended_channel_is_share_seen(ch, hash), 1);
 	memset(other, 0x77, sizeof(other));
 	CHECK_EQ(sv2_ffi_extended_channel_is_share_seen(ch, other), 0);
@@ -2624,9 +2656,13 @@ static void test_plain_session(void) {
 	CHECK_EQ(sv2_ffi_plain_encode(NULL, &m, wire, sizeof(wire)), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_plain_encoded_size(NULL), SV2_FFI_ERR_INVALID);
 	// a byte at a time, then the frame after it in one piece
+	// the decoder says what it is missing: the header, then the payload
+	CHECK_EQ(sv2_ffi_plain_read_len(b), 6);
+	CHECK_EQ(sv2_ffi_plain_read_len(NULL), SV2_FFI_ERR_INVALID);
 	for (i = 0; i < n - 1; i++) {
 		CHECK_EQ(sv2_ffi_plain_try_decode(b, wire + i, 1, &consumed, &back), SV2_FFI_NEED_MORE);
 		CHECK_EQ(consumed, 1);
+		CHECK_EQ(sv2_ffi_plain_read_len(b), i < 5 ? 5 - i : n - 1 - i);
 	}
 	CHECK_EQ(sv2_ffi_plain_try_decode(b, wire + n - 1, 1, &consumed, &back), SV2_FFI_OK);
 	CHECK_EQ(back.msg_type, SV2_FFI_MSG_SET_TARGET);
@@ -2761,7 +2797,7 @@ static void test_partial_share_batch(void) {
 	es.ntime = 1700000001;
 	es.version = 0x20000000;
 	es.extranonce = bytes(extranonce, sizeof(extranonce));
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &es, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &es, hash, NULL, 0, NULL, NULL), SV2_FFI_SHARE_VALID);
 	CHECK_EQ(sv2_ffi_extended_channel_share_accounting(ext, &acc), SV2_FFI_OK);
 	CHECK(!acc.should_acknowledge);
 	CHECK_EQ(acc.last_batch_accepted, 1);
@@ -2769,7 +2805,7 @@ static void test_partial_share_batch(void) {
 	CHECK_EQ(sv2_ffi_extended_channel_close_partial_share_batch(ext), 1);
 	CHECK_EQ(sv2_ffi_extended_channel_close_partial_share_batch(ext), 0);
 
-	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &job, &job_id, root), SV2_FFI_OK);
+	CHECK_EQ(std_prebuilt(std, &job, &job_id, root), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_standard_channel_activate_job(std, job_id, zero, 0x1d00ffff, 1700000000), SV2_FFI_OK);
 	memset(&ss, 0, sizeof(ss));
 	ss.channel_id = 9;
@@ -2778,7 +2814,7 @@ static void test_partial_share_batch(void) {
 	ss.nonce = 1;
 	ss.ntime = 1700000001;
 	ss.version = 0x20000000;
-	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &ss, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &ss, hash, NULL, 0, NULL, NULL), SV2_FFI_SHARE_VALID);
 	CHECK_EQ(sv2_ffi_standard_channel_share_accounting(std, &acc), SV2_FFI_OK);
 	CHECK(!acc.should_acknowledge);
 	CHECK_EQ(sv2_ffi_standard_channel_close_partial_share_batch(std), 1);
@@ -2838,6 +2874,10 @@ static void test_standard_channel(void) {
 	CHECK_EQ(sv2_ffi_standard_channel_target(ch, target), SV2_FFI_OK);
 	CHECK(memcmp(target, derived, 32) != 0);
 	CHECK_EQ(sv2_ffi_standard_channel_update(NULL, 1.0e9f, easy), SV2_FFI_ERR_INVALID);
+	// a hashrate of the server's own vardiff keeps the max target
+	CHECK_EQ(sv2_ffi_standard_channel_update(ch, 2.0e9f, NULL), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_standard_channel_requested_max_target(ch, target), SV2_FFI_OK);
+	CHECK(memcmp(target, easy, 32) == 0);
 	CHECK_EQ(sv2_ffi_standard_channel_set_target(ch, zero), SV2_FFI_ERR_CH_TARGET);
 	CHECK_EQ(sv2_ffi_standard_channel_set_target(ch, easy), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_standard_channel_target(ch, target), SV2_FFI_OK);
@@ -2851,9 +2891,9 @@ static void test_standard_channel(void) {
 	job.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
 	job.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
 	job.merkle_path = bytes(NULL, 0);
-	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(ch, &job, &job_id, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(ch, &job, NULL), SV2_FFI_ERR_INVALID);
 	memset(root, 0, sizeof(root));
-	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(ch, &job, &job_id, root), SV2_FFI_OK);
+	CHECK_EQ(std_prebuilt(ch, &job, &job_id, root), SV2_FFI_OK);
 	CHECK(memcmp(root, zero, 32) != 0);
 	CHECK_EQ(sv2_ffi_standard_channel_job_target(ch, job_id, target), SV2_FFI_ERR_CH_JOB_ID);
 	// the allocator is told of a tip before a channel is put on it
@@ -2869,8 +2909,11 @@ static void test_standard_channel(void) {
 	share.ntime = 1700000001;
 	share.version = 0x20000000;
 	for (share.nonce = 1; share.nonce < 100 && !blocks; share.nonce++) {
+		Sv2FfiBlockFound found = {true, 99};
 		share.sequence_number = share.nonce;
-		r = sv2_ffi_standard_channel_validate_share(ch, &share, hash, coinbase, sizeof(coinbase), &coinbase_len);
+		r = sv2_ffi_standard_channel_validate_share(ch, &share, hash, coinbase, sizeof(coinbase), &coinbase_len, &found);
+		// a prebuilt job has no template, block or not
+		CHECK(!found.has_template_id && found.template_id == 0);
 		if (r == SV2_FFI_SHARE_VALID) {
 			valid++;
 			CHECK_EQ(coinbase_len, 0);
@@ -2892,17 +2935,25 @@ static void test_standard_channel(void) {
 
 	// the same share again, then one on a job the next tip made stale
 	share.nonce--;
-	CHECK_EQ(sv2_ffi_standard_channel_validate_share(ch, &share, hash, NULL, 0, NULL), SV2_FFI_ERR_SHARE_DUPLICATE);
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(ch, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_ERR_SHARE_DUPLICATE);
 	old_job = job_id;
-	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(ch, &job, &job_id, root), SV2_FFI_OK);
+	CHECK_EQ(std_prebuilt(ch, &job, &job_id, root), SV2_FFI_OK);
 	tip[0] = 3;
 	// the allocator is told of a tip before a channel is put on it
 	CHECK_EQ(sv2_ffi_extranonce_allocator_set_prev_hash(a, tip), SV2_FFI_OK);
 	CHECK_EQ(sv2_ffi_standard_channel_activate_job(ch, job_id, tip, 0x207fffff, 1700000200), SV2_FFI_OK);
 	share.job_id = old_job;
 	share.nonce = 1000;
-	CHECK_EQ(sv2_ffi_standard_channel_validate_share(ch, &share, hash, NULL, 0, NULL), SV2_FFI_ERR_SHARE_STALE);
-	CHECK_EQ(sv2_ffi_standard_channel_validate_share(ch, &share, NULL, NULL, 0, NULL), SV2_FFI_ERR_INVALID);
+	{
+		// a refused share names no template
+		Sv2FfiBlockFound found = {true, 99};
+		CHECK_EQ(sv2_ffi_standard_channel_validate_share(ch, &share, hash, NULL, 0, NULL, &found), SV2_FFI_ERR_SHARE_STALE);
+		CHECK(!found.has_template_id && found.template_id == 0);
+		found.has_template_id = true;
+		CHECK_EQ(sv2_ffi_standard_channel_validate_share(NULL, &share, hash, NULL, 0, NULL, &found), SV2_FFI_ERR_INVALID);
+		CHECK(!found.has_template_id);
+	}
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(ch, &share, NULL, NULL, 0, NULL, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_standard_channel_share_accounting(ch, &acc), SV2_FFI_OK);
 	CHECK_EQ(acc.shares_rejected, 2);
 	CHECK_EQ(sv2_ffi_standard_channel_share_accounting(ch, NULL), SV2_FFI_ERR_INVALID);
@@ -3093,7 +3144,7 @@ static void test_client_extended_channel(void) {
 	CHECK_EQ(sv2_ffi_client_extended_channel_validate_share(cli, &share, NULL), SV2_FFI_ERR_INVALID);
 	r = sv2_ffi_client_extended_channel_validate_share(cli, &share, cli_hash);
 	CHECK(r == SV2_FFI_SHARE_VALID || r == SV2_FFI_SHARE_BLOCK);
-	CHECK_EQ(sv2_ffi_extended_channel_validate_share(srv, &share, srv_hash, NULL, 0, NULL), r);
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(srv, &share, srv_hash, NULL, 0, NULL, NULL), r);
 	CHECK(memcmp(cli_hash, srv_hash, 32) == 0);
 	CHECK_EQ(sv2_ffi_client_extended_channel_validate_share(cli, &share, cli_hash), SV2_FFI_ERR_SHARE_DUPLICATE);
 	share.extranonce = bytes(long_extranonce, sizeof(long_extranonce));
@@ -3247,7 +3298,7 @@ static void test_client_standard_channel(void) {
 	pj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
 	pj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
 	pj.merkle_path = bytes(NULL, 0);
-	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(srv, &pj, &job_id, root), SV2_FFI_OK);
+	CHECK_EQ(std_prebuilt(srv, &pj, &job_id, root), SV2_FFI_OK);
 
 	memset(&nmj, 0, sizeof(nmj));
 	nmj.channel_id = 21;
@@ -3293,7 +3344,7 @@ static void test_client_standard_channel(void) {
 	CHECK_EQ(sv2_ffi_client_standard_channel_validate_share(cli, &share, NULL), SV2_FFI_ERR_INVALID);
 	r = sv2_ffi_client_standard_channel_validate_share(cli, &share, cli_hash);
 	CHECK(r == SV2_FFI_SHARE_VALID || r == SV2_FFI_SHARE_BLOCK);
-	CHECK_EQ(sv2_ffi_standard_channel_validate_share(srv, &share, srv_hash, NULL, 0, NULL), r);
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(srv, &share, srv_hash, NULL, 0, NULL, NULL), r);
 	CHECK(memcmp(cli_hash, srv_hash, 32) == 0);
 	CHECK_EQ(sv2_ffi_client_standard_channel_validate_share(cli, &share, cli_hash), SV2_FFI_ERR_SHARE_DUPLICATE);
 	// active copy is value data and stays valid across validate_share
@@ -3726,7 +3777,7 @@ static void test_server_job_refusals(void) {
 	share.job_id = first + 50;
 	share.ntime = 1700000001;
 	share.version = 0x20000000;
-	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &share, hash, NULL, 0, NULL), SV2_FFI_ERR_SHARE_JOB_ID);
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_ERR_SHARE_JOB_ID);
 	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares(std, 0, (uint8_t *)code, sizeof(code), &n), 14);
 	CHECK(memcmp(code, "invalid-job-id", 14) == 0 && n == 1);
 	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares(std, 0, (uint8_t *)code, 3, &n), SV2_FFI_ERR_OVERFLOW);
@@ -3740,7 +3791,7 @@ static void test_server_job_refusals(void) {
 	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares_error_count(std, (const uint8_t *)"x", 1, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_standard_channel_rejected_shares_error_count(NULL, (const uint8_t *)"x", 1, &n), SV2_FFI_ERR_INVALID);
 	share.job_id = first;
-	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &share, hash, NULL, 0, NULL), SV2_FFI_SHARE_VALID);
+	CHECK_EQ(sv2_ffi_standard_channel_validate_share(std, &share, hash, NULL, 0, NULL, NULL), SV2_FFI_SHARE_VALID);
 	CHECK_EQ(sv2_ffi_standard_channel_is_share_seen(std, hash), 1);
 	CHECK_EQ(sv2_ffi_standard_channel_is_share_seen(std, easy), 0);
 	CHECK_EQ(sv2_ffi_standard_channel_is_share_seen(std, NULL), SV2_FFI_ERR_INVALID);
@@ -4471,6 +4522,7 @@ static void test_block_on_template_job(void) {
 	Sv2FfiServerExtendedJob job;
 	Sv2FfiSubmitSharesExtended share;
 	Sv2FfiPrebuiltJob pj;
+	Sv2FfiBlockFound found = {false, 0};
 	uint32_t needed = 99, coinbase_len = 99, plen = 99, qlen = 99, id = 99, nonce;
 	int32_t status = 99, r = 0;
 
@@ -4514,7 +4566,7 @@ static void test_block_on_template_job(void) {
 	pj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
 	pj.merkle_path = bytes(NULL, 0);
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &pj, &id), SV2_FFI_ERR_CH_CHAIN_TIP);
-	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &pj, &id, hash), SV2_FFI_ERR_CH_CHAIN_TIP);
+	CHECK_EQ(std_prebuilt(std, &pj, &id, hash), SV2_FFI_ERR_CH_CHAIN_TIP);
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, NULL, &id), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &pj, NULL), SV2_FFI_ERR_INVALID);
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(NULL, &pj, &id), SV2_FFI_ERR_INVALID);
@@ -4549,9 +4601,20 @@ static void test_block_on_template_job(void) {
 	for (nonce = 0; nonce < 400 && r != SV2_FFI_SHARE_BLOCK; nonce++) {
 		share.nonce = nonce;
 		share.sequence_number = nonce + 1;
-		r = sv2_ffi_extended_channel_validate_share(ext, &share, hash, coinbase, sizeof(coinbase), &coinbase_len);
+		r = sv2_ffi_extended_channel_validate_share(ext, &share, hash, coinbase, sizeof(coinbase), &coinbase_len, &found);
+		// only a block names its template
+		CHECK(found.has_template_id == (r == SV2_FFI_SHARE_BLOCK));
 	}
 	CHECK_EQ(r, SV2_FFI_SHARE_BLOCK);
+	CHECK_EQ(found.template_id, 1);
+	// a refused share names none
+	found.has_template_id = true;
+	share.job_id = 777;
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(ext, &share, hash, NULL, 0, NULL, &found), SV2_FFI_ERR_SHARE_JOB_ID);
+	CHECK(!found.has_template_id);
+	found.has_template_id = true;
+	CHECK_EQ(sv2_ffi_extended_channel_validate_share(NULL, &share, hash, NULL, 0, NULL, &found), SV2_FFI_ERR_INVALID);
+	CHECK(!found.has_template_id);
 	// the block's coinbase is the one with the BIP141 data
 	CHECK_EQ(coinbase_len, job.coinbase_tx_prefix_with_bip141.len + 12 + job.coinbase_tx_suffix_with_bip141.len);
 	CHECK(memcmp(coinbase, job.coinbase_tx_prefix_with_bip141.data, job.coinbase_tx_prefix_with_bip141.len) == 0);
@@ -4572,11 +4635,11 @@ static void test_block_on_template_job(void) {
 	// under a tip: a prebuilt job from before it, and bytes that are no coinbase
 	pj.ntime_start = 1600000000;
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &pj, &id), SV2_FFI_ERR_CH_NTIME_START);
-	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &pj, &id, hash), SV2_FFI_ERR_CH_NTIME_START);
+	CHECK_EQ(std_prebuilt(std, &pj, &id, hash), SV2_FFI_ERR_CH_NTIME_START);
 	pj.ntime_start = 1700000000;
 	pj.coinbase_tx_prefix = bytes(long_bytes, 8);
 	CHECK_EQ(sv2_ffi_extended_channel_prebuilt_job(ext, &pj, &id), SV2_FFI_ERR_CH_COINBASE);
-	CHECK_EQ(sv2_ffi_standard_channel_prebuilt_job(std, &pj, &id, hash), SV2_FFI_ERR_CH_COINBASE);
+	CHECK_EQ(std_prebuilt(std, &pj, &id, hash), SV2_FFI_ERR_CH_COINBASE);
 	// a past job the channel does not have
 	CHECK_EQ(sv2_ffi_extended_channel_past_job(ext, 77, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
 	CHECK_EQ(sv2_ffi_extended_channel_past_job(ext, 77, NULL, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);

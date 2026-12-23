@@ -404,29 +404,48 @@ pub(crate) unsafe fn prebuilt(j: *const Sv2FfiPrebuiltJob) -> Result<PrebuiltJob
     })
 }
 
+/// What `_validate_share()` tells of a block besides its hash and its
+/// coinbase.
+#[repr(C)]
+pub struct Sv2FfiBlockFound {
+    /// False for a share that is no block, and for a block on a job that
+    /// was not built from a template (a custom or a prebuilt job)
+    pub has_template_id: bool,
+    /// The `template_id` of the NewTemplate the block's job was built
+    /// from: the one SubmitSolution carries
+    pub template_id: u64,
+}
+
 /// Fold the crate's verdict into a status.  A share that passes has its
 /// hash written to `hash` (the double SHA-256 as bytes).  With a block,
 /// `*coinbase_len` gets the length of the coinbase the crate returns and
 /// the bytes go to `coinbase` when they fit in `coinbase_cap`; for anything
-/// else `*coinbase_len` is 0.  Either pointer may be NULL.
+/// else `*coinbase_len` is 0.  `*block` gets the id of the template the
+/// block's job was built from, and no id for anything else.  Each of the
+/// three pointers may be NULL.
 ///
 /// # Safety
 /// `coinbase` must be NULL or point at `coinbase_cap` writable bytes, and
-/// `coinbase_len` must be NULL or writable.
+/// `coinbase_len` and `block` must be NULL or writable.
 pub(crate) unsafe fn share_status(
     r: Result<ShareValidationResult, ShareValidationError>,
     hash: &mut [u8; 32],
     coinbase: *mut u8,
     coinbase_cap: u32,
     coinbase_len: *mut u32,
+    block: *mut Sv2FfiBlockFound,
 ) -> i32 {
     // SAFETY: forwarded to the caller
     let coinbase_len = unsafe { coinbase_len.as_mut() };
-    match r {
+    let mut template_id = None;
+    let status = match r {
         Ok(v) => {
             let (status, h, block_coinbase) = match v {
                 ShareValidationResult::Valid(h) => (SV2_FFI_SHARE_VALID, h, Vec::new()),
-                ShareValidationResult::BlockFound(h, _, c) => (SV2_FFI_SHARE_BLOCK, h, c),
+                ShareValidationResult::BlockFound(h, id, c) => {
+                    template_id = id;
+                    (SV2_FFI_SHARE_BLOCK, h, c)
+                }
             };
             hash.copy_from_slice(&h.to_byte_array());
             if let Some(len) = coinbase_len {
@@ -444,7 +463,17 @@ pub(crate) unsafe fn share_status(
             }
             share_error(e)
         }
+    };
+    if !block.is_null() {
+        // SAFETY: non-null, and writable as the caller vouches
+        unsafe {
+            block.write(Sv2FfiBlockFound {
+                has_template_id: template_id.is_some(),
+                template_id: template_id.unwrap_or(0),
+            })
+        };
     }
+    status
 }
 
 /// The 32 byte buffer a share's hash goes to, checked before the share is,

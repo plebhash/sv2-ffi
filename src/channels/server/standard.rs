@@ -13,12 +13,12 @@ use mining_sv2::SubmitSharesStandardOwned;
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
 use crate::channels::server::{
     accounting, chain_tip, hash_out, le_target, origin_template_out, outputs, prebuilt, share_status, standard_job_out,
-    tag, user_identity, Sv2FfiGroupChannel, Sv2FfiServerStandardJob,
+    tag, user_identity, Sv2FfiBlockFound, Sv2FfiGroupChannel, Sv2FfiServerStandardJob,
 };
 use crate::channels::{
     take_allocated, Sv2FfiChannelOpen, Sv2FfiExtranoncePrefix, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
     SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID,
-    SV2_FFI_ERR_CH_MAX_TARGET, SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_NTIME_START, SV2_FFI_ERR_CH_OTHER,
+    SV2_FFI_ERR_CH_MAX_TARGET, SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_NTIME_START,
     SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE, SV2_FFI_ERR_CH_TARGET,
 };
 use crate::ffi::{guard, input, obj, obj_mut, output, ret, Sv2FfiBytes};
@@ -218,8 +218,8 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_target(ch: *const Sv2FfiStanda
 /// As `sv2_ffi_extended_channel_update()`.
 ///
 /// # Safety
-/// `ch` must be a live channel and `max_target` must point at 32 readable
-/// bytes.
+/// `ch` must be a live channel and `max_target` must be NULL or point at
+/// 32 readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_standard_channel_update(
     ch: *mut Sv2FfiStandardChannel,
@@ -229,42 +229,38 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_update(
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
             // SAFETY: forwarded to the caller
-            let (ch, t) = unsafe { (obj_mut(ch)?, le_target(max_target)?) };
-            ch.inner.update_channel(nominal_hash_rate, Some(t)).map_err(err)?;
+            let ch = unsafe { obj_mut(ch)? };
+            let max_target = if max_target.is_null() {
+                None
+            } else {
+                // SAFETY: forwarded to the caller
+                Some(unsafe { le_target(max_target)? })
+            };
+            ch.inner.update_channel(nominal_hash_rate, max_target).map_err(err)?;
             Ok(SV2_FFI_OK)
         })())
     })
 }
 
-/// As `sv2_ffi_extended_channel_prebuilt_job()`, with the merkle root of
-/// the job's NewMiningJob, computed by the crate from the bytes and the
-/// channel's extranonce, written to `merkle_root` (32 bytes).
+/// As `sv2_ffi_extended_channel_prebuilt_job()`.  The merkle root of the
+/// job's NewMiningJob, which the crate computes from the bytes and the
+/// channel's extranonce, is in the job's record
+/// (`sv2_ffi_standard_channel_future_job()`, `_active_job()`).
 ///
 /// # Safety
 /// `ch` must be a live channel, `job` must point at a record whose byte
-/// fields describe readable memory, `job_id` must be writable and
-/// `merkle_root` must point at 32 writable bytes.
+/// fields describe readable memory, and `job_id` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_standard_channel_prebuilt_job(
     ch: *mut Sv2FfiStandardChannel,
     job: *const Sv2FfiPrebuiltJob,
     job_id: *mut u32,
-    merkle_root: *mut u8,
 ) -> i32 {
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
             // SAFETY: forwarded to the caller
-            let (ch, job, job_id, root) =
-                unsafe { (obj_mut(ch)?, prebuilt(job)?, obj_mut(job_id)?, output(merkle_root, 32)?) };
-            let future = job.ntime_start.is_none();
-            let id = ch.inner.on_prebuilt_job(job).map_err(err)?;
-            let j = if future {
-                ch.inner.get_future_job(id)
-            } else {
-                ch.inner.get_active_job()
-            };
-            root.copy_from_slice(&j.ok_or(SV2_FFI_ERR_CH_OTHER)?.get_merkle_root().to_array());
-            *job_id = id;
+            let (ch, job, job_id) = unsafe { (obj_mut(ch)?, prebuilt(job)?, obj_mut(job_id)?) };
+            *job_id = ch.inner.on_prebuilt_job(job).map_err(err)?;
             Ok(SV2_FFI_OK)
         })())
     })
@@ -320,8 +316,8 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_activate_job(
 /// # Safety
 /// `ch` must be a live channel, `share` must be readable, `hash` must
 /// point at 32 writable bytes, `coinbase` must be NULL or point at
-/// `coinbase_cap` writable bytes, and `coinbase_len` must be NULL or
-/// writable.
+/// `coinbase_cap` writable bytes, and `coinbase_len` and `block` must be
+/// NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn sv2_ffi_standard_channel_validate_share(
     ch: *mut Sv2FfiStandardChannel,
@@ -330,6 +326,7 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_validate_share(
     coinbase: *mut u8,
     coinbase_cap: u32,
     coinbase_len: *mut u32,
+    block: *mut Sv2FfiBlockFound,
 ) -> i32 {
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
@@ -337,6 +334,15 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_validate_share(
             // SAFETY: forwarded to the caller
             if let Some(len) = unsafe { coinbase_len.as_mut() } {
                 *len = 0;
+            }
+            if !block.is_null() {
+                // SAFETY: non-null, and writable as the caller vouches
+                unsafe {
+                    block.write(Sv2FfiBlockFound {
+                        has_template_id: false,
+                        template_id: 0,
+                    })
+                };
             }
             // SAFETY: forwarded to the caller
             let (ch, s, hash) = unsafe { (obj_mut(ch)?, obj(share)?, hash_out(hash)?) };
@@ -356,6 +362,7 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_validate_share(
                     coinbase,
                     coinbase_cap,
                     coinbase_len,
+                    block,
                 )
             })
         })())

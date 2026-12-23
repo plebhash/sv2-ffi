@@ -305,6 +305,33 @@ mod tests {
         }
     }
 
+    // A prebuilt job for a standard channel, and the merkle root the crate
+    // computed for it, which the job's record has
+    unsafe fn std_prebuilt(
+        ch: *mut Sv2FfiStandardChannel,
+        job: &Sv2FfiPrebuiltJob,
+        job_id: &mut u32,
+        root: *mut u8,
+    ) -> i32 {
+        unsafe {
+            let r = sv2_ffi_standard_channel_prebuilt_job(ch, job, job_id);
+            if r != SV2_FFI_OK {
+                return r;
+            }
+            let mut rec: Sv2FfiServerStandardJob = core::mem::zeroed();
+            let mut buf = [0u8; 512];
+            let r = if job.has_ntime_start {
+                sv2_ffi_standard_channel_active_job(ch, &mut rec, buf.as_mut_ptr(), 512, core::ptr::null_mut())
+            } else {
+                sv2_ffi_standard_channel_future_job(ch, *job_id, &mut rec, buf.as_mut_ptr(), 512, core::ptr::null_mut())
+            };
+            if r == SV2_FFI_OK {
+                core::ptr::copy_nonoverlapping(rec.merkle_root.as_ptr(), root, 32);
+            }
+            r
+        }
+    }
+
     // Open a client channel with the prefix bytes of a Success message
     unsafe fn cli_ext_new(
         prefix: &[u8],
@@ -399,7 +426,17 @@ mod tests {
         share: &Sv2FfiSubmitSharesExtended,
         hash: &mut [u8; 32],
     ) -> i32 {
-        unsafe { sv2_ffi_extended_channel_validate_share(ch, share, hash.as_mut_ptr(), null_mut(), 0, null_mut()) }
+        unsafe {
+            sv2_ffi_extended_channel_validate_share(
+                ch,
+                share,
+                hash.as_mut_ptr(),
+                null_mut(),
+                0,
+                null_mut(),
+                core::ptr::null_mut(),
+            )
+        }
     }
 
     unsafe fn validate_std(
@@ -407,7 +444,17 @@ mod tests {
         share: &Sv2FfiSubmitSharesStandard,
         hash: &mut [u8; 32],
     ) -> i32 {
-        unsafe { sv2_ffi_standard_channel_validate_share(ch, share, hash.as_mut_ptr(), null_mut(), 0, null_mut()) }
+        unsafe {
+            sv2_ffi_standard_channel_validate_share(
+                ch,
+                share,
+                hash.as_mut_ptr(),
+                null_mut(),
+                0,
+                null_mut(),
+                core::ptr::null_mut(),
+            )
+        }
     }
 
     #[test]
@@ -520,7 +567,7 @@ mod tests {
 
             let (mut job_id, mut root) = (0, [0u8; 32]);
             assert_eq!(
-                sv2_ffi_standard_channel_prebuilt_job(ch, &job(&prefix, &suffix), &mut job_id, root.as_mut_ptr()),
+                std_prebuilt(ch, &job(&prefix, &suffix), &mut job_id, root.as_mut_ptr()),
                 SV2_FFI_OK
             );
             assert_ne!(root, [0u8; 32]);
@@ -552,7 +599,7 @@ mod tests {
             // a job active at once has its merkle root too
             let (mut second, mut second_root) = (0, [0u8; 32]);
             assert_eq!(
-                sv2_ffi_standard_channel_prebuilt_job(
+                std_prebuilt(
                     ch,
                     &active(&prefix, &suffix, 1_700_000_000),
                     &mut second,
@@ -637,6 +684,7 @@ mod tests {
                     out.as_mut_ptr(),
                     cap,
                     &mut len,
+                    core::ptr::null_mut(),
                 );
                 match s {
                     SV2_FFI_SHARE_VALID => {
@@ -1254,7 +1302,7 @@ mod tests {
 
             let (mut std_job_id, mut root) = (0u32, [0u8; 32]);
             assert_eq!(
-                sv2_ffi_standard_channel_prebuilt_job(srv_std, &pj, &mut std_job_id, root.as_mut_ptr()),
+                std_prebuilt(srv_std, &pj, &mut std_job_id, root.as_mut_ptr()),
                 SV2_FFI_OK
             );
             let grp_job = crate::messages::Sv2FfiNewExtendedMiningJob {

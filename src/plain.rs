@@ -173,3 +173,26 @@ pub unsafe extern "C" fn sv2_ffi_plain_try_decode(
         })())
     })
 }
+
+/// How many bytes the session's decoder is missing from the header, and
+/// once that is whole from the payload, of the frame it is receiving, at
+/// most one chunk: what to read from the socket before the
+/// next `sv2_ffi_plain_try_decode()` for a read that takes no byte of the
+/// frame after.  It changes with every decode.  `SV2_FFI_ERR_STATE` once
+/// the session is over.
+///
+/// # Safety
+/// `p` must be a live session.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_plain_read_len(p: *const Sv2FfiPlain) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let p = unsafe { obj(p)? };
+            if p.dead {
+                return Err(SV2_FFI_ERR_STATE);
+            }
+            i32::try_from(p.decoder.read_len()).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}

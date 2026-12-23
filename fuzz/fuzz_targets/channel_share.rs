@@ -166,11 +166,10 @@ fuzz_target!(|data: &[u8]| {
                         },
                     };
                     let mut id = 0;
-                    let mut root = [0u8; 32];
                     let r = if extended {
                         sv2_ffi_extended_channel_prebuilt_job(ext, &job, &mut id)
                     } else {
-                        sv2_ffi_standard_channel_prebuilt_job(std, &job, &mut id, root.as_mut_ptr())
+                        sv2_ffi_standard_channel_prebuilt_job(std, &job, &mut id)
                     };
                     if r == SV2_FFI_OK {
                         job_ids.push(id);
@@ -222,6 +221,7 @@ fuzz_target!(|data: &[u8]| {
                             cb.as_mut_ptr(),
                             cap,
                             &mut cb_len,
+                            core::ptr::null_mut(),
                         )
                     } else {
                         let share = Sv2FfiSubmitSharesStandard {
@@ -239,6 +239,7 @@ fuzz_target!(|data: &[u8]| {
                             cb.as_mut_ptr(),
                             cap,
                             &mut cb_len,
+                            core::ptr::null_mut(),
                         )
                     };
                     let ok = r == SV2_FFI_SHARE_VALID || r == SV2_FFI_SHARE_BLOCK;

@@ -574,6 +574,29 @@ pub unsafe extern "C" fn sv2_ffi_noise_try_decode(
     })
 }
 
+/// How many bytes the session's decoder is missing from the encrypted
+/// header or chunk it is receiving, at most one chunk: what to read from
+/// the socket before the next `sv2_ffi_noise_try_decode()` for a read that
+/// takes no byte of the frame after.  It changes with every decode.
+/// `SV2_FFI_ERR_STATE` before the handshake is done or once the session is
+/// over.
+///
+/// # Safety
+/// `n` must be a live session.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_noise_read_len(n: *const Sv2FfiNoise) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let n = unsafe { obj(n)? };
+            let Role::Transport { .. } = &n.role else {
+                return Err(SV2_FFI_ERR_STATE);
+            };
+            i32::try_from(n.decoder.read_len()).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
