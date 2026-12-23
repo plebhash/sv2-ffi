@@ -462,13 +462,15 @@ typedef struct Sv2FfiSetNewPrevHashMining {
   uint32_t nbits;
 } Sv2FfiSetNewPrevHashMining;
 
-// The active job of a client extended channel.  Every `Sv2FfiBytes` field
-// points into the caller buffer passed to
-// `sv2_ffi_client_extended_channel_active_job()` and is never NULL even
+// A job of a client extended channel.  Every `Sv2FfiBytes` field points
+// into the caller buffer passed to the function that filled the record,
+// such as `sv2_ffi_client_extended_channel_active_job()`, and is never NULL even
 // when `len` is 0, so the record is valid for as long as the caller keeps
 // that buffer unchanged.
 typedef struct Sv2FfiClientExtendedJob {
   uint32_t job_id;
+  // False for a future job, which has no `ntime_start` yet
+  bool has_ntime_start;
   uint32_t ntime_start;
   uint32_t version;
   bool version_rolling_allowed;
@@ -520,6 +522,32 @@ typedef struct Sv2FfiClientShareAccounting {
   uint32_t blocks_found;
 } Sv2FfiClientShareAccounting;
 
+// SetCustomMiningJob (0x22).  `merkle_path` is `merkle_path_count` 32
+// byte hashes back to back.
+typedef struct Sv2FfiSetCustomMiningJob {
+  uint32_t channel_id;
+  uint32_t request_id;
+  struct Sv2FfiBytes token;
+  uint32_t version;
+  uint8_t prev_hash[32];
+  uint32_t ntime_start;
+  uint32_t nbits;
+  uint32_t coinbase_tx_version;
+  struct Sv2FfiBytes coinbase_prefix;
+  uint32_t coinbase_tx_input_n_sequence;
+  struct Sv2FfiBytes coinbase_tx_outputs;
+  uint32_t coinbase_tx_locktime;
+  uint8_t merkle_path_count;
+  struct Sv2FfiBytes merkle_path;
+} Sv2FfiSetCustomMiningJob;
+
+// SetCustomMiningJob.Success (0x23)
+typedef struct Sv2FfiSetCustomMiningJobSuccess {
+  uint32_t channel_id;
+  uint32_t request_id;
+  uint32_t job_id;
+} Sv2FfiSetCustomMiningJobSuccess;
+
 // NewMiningJob (0x15).  `has_ntime_start` false is a future job.
 typedef struct Sv2FfiNewMiningJob {
   uint32_t channel_id;
@@ -530,10 +558,12 @@ typedef struct Sv2FfiNewMiningJob {
   uint8_t merkle_root[32];
 } Sv2FfiNewMiningJob;
 
-// The active job of a client standard channel.  Plain value data with no
-// borrowed pointers.
+// A job of a client standard channel.  Plain value data with no borrowed
+// pointers.
 typedef struct Sv2FfiClientStandardJob {
   uint32_t job_id;
+  // False for a future job, which has no `ntime_start` yet
+  bool has_ntime_start;
   uint32_t ntime_start;
   uint32_t version;
   uint8_t merkle_root[32];
@@ -720,25 +750,6 @@ typedef struct Sv2FfiSetNewPrevHashTemplate {
   uint8_t target[32];
 } Sv2FfiSetNewPrevHashTemplate;
 
-// SetCustomMiningJob (0x22).  `merkle_path` is `merkle_path_count` 32
-// byte hashes back to back.
-typedef struct Sv2FfiSetCustomMiningJob {
-  uint32_t channel_id;
-  uint32_t request_id;
-  struct Sv2FfiBytes token;
-  uint32_t version;
-  uint8_t prev_hash[32];
-  uint32_t ntime_start;
-  uint32_t nbits;
-  uint32_t coinbase_tx_version;
-  struct Sv2FfiBytes coinbase_prefix;
-  uint32_t coinbase_tx_input_n_sequence;
-  struct Sv2FfiBytes coinbase_tx_outputs;
-  uint32_t coinbase_tx_locktime;
-  uint8_t merkle_path_count;
-  struct Sv2FfiBytes merkle_path;
-} Sv2FfiSetCustomMiningJob;
-
 // A job of a server standard channel.  Every `Sv2FfiBytes` field points
 // into the caller buffer passed to the function that filled the record,
 // and is never NULL even when `len` is 0.
@@ -907,13 +918,6 @@ typedef struct Sv2FfiSetGroupChannel {
   uint16_t channel_ids_count;
   struct Sv2FfiBytes channel_ids;
 } Sv2FfiSetGroupChannel;
-
-// SetCustomMiningJob.Success (0x23)
-typedef struct Sv2FfiSetCustomMiningJobSuccess {
-  uint32_t channel_id;
-  uint32_t request_id;
-  uint32_t job_id;
-} Sv2FfiSetCustomMiningJobSuccess;
 
 // SetCustomMiningJob.Error (0x24)
 typedef struct Sv2FfiSetCustomMiningJobError {
@@ -1271,6 +1275,216 @@ int32_t sv2_ffi_client_extended_channel_on_share_rejection(struct Sv2FfiClientEx
 int32_t sv2_ffi_client_extended_channel_share_accounting(const struct Sv2FfiClientExtendedChannel *ch,
                                                          struct Sv2FfiClientShareAccounting *out);
 
+// The `user_identity` the channel was opened with, written to `out`
+// (capacity `cap`).  Returns its length, or `SV2_FFI_ERR_OVERFLOW`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must point at `cap` writable bytes.
+int32_t sv2_ffi_client_extended_channel_user_identity(const struct Sv2FfiClientExtendedChannel *ch,
+                                                      uint8_t *out,
+                                                      uint32_t cap);
+
+// How many leading bytes of the channel's extranonce prefix are its
+// upstream's, or `SV2_FFI_ERR_INVALID`: all of a prefix given as bytes,
+// and the upstream part of one that came from an allocator
+// (`sv2_ffi_client_extended_channel_new_with_allocator()`).
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_extended_channel_upstream_prefix_len(const struct Sv2FfiClientExtendedChannel *ch);
+
+// For a proxy whose own upstream changed its extranonce prefix: replace
+// the upstream part of the channel's prefix with the `len` bytes at
+// `upstream_prefix`.  A prefix that came from an allocator keeps the
+// part the allocator added and its allocation; one given as bytes is
+// replaced whole.  Jobs received before keep the bytes they were
+// created under.  `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the result would
+// be too long, leaving the channel unchanged.
+//
+// # Safety
+// `ch` must be a live channel and `upstream_prefix` must point at `len`
+// readable bytes, or be NULL when `len` is 0.
+int32_t sv2_ffi_client_extended_channel_set_upstream_extranonce_prefix(struct Sv2FfiClientExtendedChannel *ch,
+                                                                       const uint8_t *upstream_prefix,
+                                                                       uint32_t len);
+
+// Set the channel's chain tip (`prev_hash`, 32 bytes as on the wire,
+// `nbits`, `ntime_start`).  A first tip only initializes the channel, and
+// the current one again changes nothing.  Another tip is a chain tip
+// change: the jobs of the previous tip go stale.
+//
+// # Safety
+// `ch` must be a live channel and `prev_hash` must point at 32 readable
+// bytes.
+int32_t sv2_ffi_client_extended_channel_set_chain_tip(struct Sv2FfiClientExtendedChannel *ch,
+                                                      const uint8_t *prev_hash,
+                                                      uint32_t nbits,
+                                                      uint32_t ntime_start);
+
+// The channel's nominal hashrate, in hashes per second, written to `*out`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_extended_channel_nominal_hashrate(const struct Sv2FfiClientExtendedChannel *ch,
+                                                         float *out);
+
+// As `sv2_ffi_client_extended_channel_active_job()`, for the future job
+// `job_id`: one received without an `ntime_start`, which waits for its
+// SetNewPrevHash.  `SV2_FFI_ERR_CH_JOB_ID` when there is none.
+//
+// # Safety
+// As `sv2_ffi_client_extended_channel_active_job()`.
+int32_t sv2_ffi_client_extended_channel_future_job(const struct Sv2FfiClientExtendedChannel *ch,
+                                                   uint32_t job_id,
+                                                   struct Sv2FfiClientExtendedJob *out,
+                                                   uint8_t *buf,
+                                                   uint32_t cap,
+                                                   uint32_t *needed);
+
+// As `sv2_ffi_client_extended_channel_active_job()`, for the past job
+// `job_id`: one that was active under the current chain tip, on which a
+// share is still valid.
+//
+// # Safety
+// As `sv2_ffi_client_extended_channel_active_job()`.
+int32_t sv2_ffi_client_extended_channel_past_job(const struct Sv2FfiClientExtendedChannel *ch,
+                                                 uint32_t job_id,
+                                                 struct Sv2FfiClientExtendedJob *out,
+                                                 uint8_t *buf,
+                                                 uint32_t cap,
+                                                 uint32_t *needed);
+
+// As `sv2_ffi_client_extended_channel_active_job()`, for the stale job
+// `job_id`: one of a chain tip the channel has left, on which a share is
+// `SV2_FFI_ERR_SHARE_STALE`.
+//
+// # Safety
+// As `sv2_ffi_client_extended_channel_active_job()`.
+int32_t sv2_ffi_client_extended_channel_stale_job(const struct Sv2FfiClientExtendedChannel *ch,
+                                                  uint32_t job_id,
+                                                  struct Sv2FfiClientExtendedJob *out,
+                                                  uint8_t *buf,
+                                                  uint32_t cap,
+                                                  uint32_t *needed);
+
+// The number of future jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_extended_channel_future_jobs_count(const struct Sv2FfiClientExtendedChannel *ch);
+
+// Copy the ids of the channel's future jobs, in no particular order, into
+// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+//
+// # Safety
+// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+int32_t sv2_ffi_client_extended_channel_future_job_ids(const struct Sv2FfiClientExtendedChannel *ch,
+                                                       uint32_t *out,
+                                                       uint32_t cap,
+                                                       uint32_t *needed);
+
+// The number of past jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_extended_channel_past_jobs_count(const struct Sv2FfiClientExtendedChannel *ch);
+
+// Copy the ids of the channel's past jobs, in no particular order, into
+// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+//
+// # Safety
+// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+int32_t sv2_ffi_client_extended_channel_past_job_ids(const struct Sv2FfiClientExtendedChannel *ch,
+                                                     uint32_t *out,
+                                                     uint32_t cap,
+                                                     uint32_t *needed);
+
+// The number of stale jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_extended_channel_stale_jobs_count(const struct Sv2FfiClientExtendedChannel *ch);
+
+// Copy the ids of the channel's stale jobs, in no particular order, into
+// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+//
+// # Safety
+// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+int32_t sv2_ffi_client_extended_channel_stale_job_ids(const struct Sv2FfiClientExtendedChannel *ch,
+                                                      uint32_t *out,
+                                                      uint32_t cap,
+                                                      uint32_t *needed);
+
+// Whether the channel was opened as one that needs version rolling (1) or
+// not (0), or `SV2_FFI_ERR_INVALID`.  A share is checked against its own
+// job's `version_rolling_allowed`, whatever this says; a custom job
+// declared through the channel advertises this value.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_extended_channel_is_version_rolling(const struct Sv2FfiClientExtendedChannel *ch);
+
+// The channel's whole extranonce size, prefix and rollable bytes, or
+// `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_extended_channel_full_extranonce_size(const struct Sv2FfiClientExtendedChannel *ch);
+
+// Set the channel's nominal hashrate, in hashes per second.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_extended_channel_set_nominal_hashrate(struct Sv2FfiClientExtendedChannel *ch,
+                                                             float hashrate);
+
+// For a Job Declaration Client, which learns of a new chain tip from its
+// template provider and not from a mining SetNewPrevHash: move the channel
+// to the tip `prev_hash` (32 bytes as on the wire), `nbits`,
+// `ntime_start`.  The future jobs are dropped, and the active job and the
+// past ones go stale, leaving the channel without an active job until the
+// next one arrives.
+//
+// # Safety
+// `ch` must be a live channel and `prev_hash` must point at 32 readable
+// bytes.
+int32_t sv2_ffi_client_extended_channel_on_chain_tip_update(struct Sv2FfiClientExtendedChannel *ch,
+                                                            const uint8_t *prev_hash,
+                                                            uint32_t nbits,
+                                                            uint32_t ntime_start);
+
+// For a Job Declaration Client: SetCustomMiningJob.Success for the
+// SetCustomMiningJob it sent, which becomes the channel's active job under
+// the id the upstream gave it; the previous active job retires to the
+// past jobs.  The channel needs a chain tip (`SV2_FFI_ERR_CH_CHAIN_TIP`),
+// and the job has to be the channel's and the one the reply answers:
+// `SV2_FFI_ERR_CH_OTHER` for a `channel_id` that is not the channel's, a
+// `request_id` that is not the reply's, or a `prev_hash`, `nbits` or
+// `ntime_start` other than the tip's.  `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` is a job
+// whose `coinbase_prefix` and the whole extranonce do not fit the coinbase
+// scriptSig, and `SV2_FFI_ERR_CH_COINBASE` one whose `coinbase_tx_outputs`
+// the crate cannot read.  The channel is left
+// unchanged on an error.
+//
+// # Safety
+// `ch` must be a live channel, `job` must point at a record whose byte
+// fields describe readable memory, and `success` must point at a record.
+int32_t sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(struct Sv2FfiClientExtendedChannel *ch,
+                                                                         const struct Sv2FfiSetCustomMiningJob *job,
+                                                                         const struct Sv2FfiSetCustomMiningJobSuccess *success);
+
 // Create a client group channel with the given `group_channel_id`.
 // Free with `sv2_ffi_client_group_channel_free()`.
 struct Sv2FfiClientGroupChannel *sv2_ffi_client_group_channel_new(uint32_t group_channel_id);
@@ -1312,6 +1526,12 @@ int32_t sv2_ffi_client_group_channel_remove_channel_id(struct Sv2FfiClientGroupC
 // `ch` must be NULL or a live group channel.
 bool sv2_ffi_client_group_channel_has_channel_id(const struct Sv2FfiClientGroupChannel *ch,
                                                  uint32_t channel_id);
+
+// Whether the group has no channel (true if `ch` is NULL).
+//
+// # Safety
+// `ch` must be NULL or a live group channel.
+bool sv2_ffi_client_group_channel_is_empty(const struct Sv2FfiClientGroupChannel *ch);
 
 // Copy the group's member channel IDs (in unspecified order) into `out`
 // (capacity `cap` elements).
@@ -1575,6 +1795,149 @@ int32_t sv2_ffi_client_standard_channel_on_share_rejection(struct Sv2FfiClientSt
 // `ch` must be a live channel and `out` must be writable.
 int32_t sv2_ffi_client_standard_channel_share_accounting(const struct Sv2FfiClientStandardChannel *ch,
                                                          struct Sv2FfiClientShareAccounting *out);
+
+// The `user_identity` the channel was opened with, written to `out`
+// (capacity `cap`).  Returns its length, or `SV2_FFI_ERR_OVERFLOW`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must point at `cap` writable bytes.
+int32_t sv2_ffi_client_standard_channel_user_identity(const struct Sv2FfiClientStandardChannel *ch,
+                                                      uint8_t *out,
+                                                      uint32_t cap);
+
+// How many leading bytes of the channel's extranonce prefix are its
+// upstream's, or `SV2_FFI_ERR_INVALID`: all of a prefix given as bytes,
+// and the upstream part of one that came from an allocator
+// (`sv2_ffi_client_standard_channel_new_with_allocator()`).
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_standard_channel_upstream_prefix_len(const struct Sv2FfiClientStandardChannel *ch);
+
+// For a proxy whose own upstream changed its extranonce prefix: replace
+// the upstream part of the channel's prefix with the `len` bytes at
+// `upstream_prefix`.  A prefix that came from an allocator keeps the
+// part the allocator added and its allocation; one given as bytes is
+// replaced whole.  Jobs received before keep the bytes they were
+// created under.  `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the result would
+// be too long, leaving the channel unchanged.
+//
+// # Safety
+// `ch` must be a live channel and `upstream_prefix` must point at `len`
+// readable bytes, or be NULL when `len` is 0.
+int32_t sv2_ffi_client_standard_channel_set_upstream_extranonce_prefix(struct Sv2FfiClientStandardChannel *ch,
+                                                                       const uint8_t *upstream_prefix,
+                                                                       uint32_t len);
+
+// Set the channel's chain tip (`prev_hash`, 32 bytes as on the wire,
+// `nbits`, `ntime_start`).  A first tip only initializes the channel, and
+// the current one again changes nothing.  Another tip is a chain tip
+// change: the jobs of the previous tip go stale.
+//
+// # Safety
+// `ch` must be a live channel and `prev_hash` must point at 32 readable
+// bytes.
+int32_t sv2_ffi_client_standard_channel_set_chain_tip(struct Sv2FfiClientStandardChannel *ch,
+                                                      const uint8_t *prev_hash,
+                                                      uint32_t nbits,
+                                                      uint32_t ntime_start);
+
+// The channel's nominal hashrate, as given at open, written to `*out`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_standard_channel_nominal_hashrate(const struct Sv2FfiClientStandardChannel *ch,
+                                                         float *out);
+
+// As `sv2_ffi_client_standard_channel_active_job()`, for the future job
+// `job_id`: one received without an `ntime_start`, which waits for its
+// SetNewPrevHash.  `SV2_FFI_ERR_CH_JOB_ID` when there is none.
+//
+// # Safety
+// As `sv2_ffi_client_standard_channel_active_job()`.
+int32_t sv2_ffi_client_standard_channel_future_job(const struct Sv2FfiClientStandardChannel *ch,
+                                                   uint32_t job_id,
+                                                   struct Sv2FfiClientStandardJob *out);
+
+// As `sv2_ffi_client_standard_channel_active_job()`, for the past job
+// `job_id`: one that was active under the current chain tip, on which a
+// share is still valid.
+//
+// # Safety
+// As `sv2_ffi_client_standard_channel_active_job()`.
+int32_t sv2_ffi_client_standard_channel_past_job(const struct Sv2FfiClientStandardChannel *ch,
+                                                 uint32_t job_id,
+                                                 struct Sv2FfiClientStandardJob *out);
+
+// As `sv2_ffi_client_standard_channel_active_job()`, for the stale job
+// `job_id`: one of a chain tip the channel has left, on which a share is
+// `SV2_FFI_ERR_SHARE_STALE`.
+//
+// # Safety
+// As `sv2_ffi_client_standard_channel_active_job()`.
+int32_t sv2_ffi_client_standard_channel_stale_job(const struct Sv2FfiClientStandardChannel *ch,
+                                                  uint32_t job_id,
+                                                  struct Sv2FfiClientStandardJob *out);
+
+// The number of future jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_standard_channel_future_jobs_count(const struct Sv2FfiClientStandardChannel *ch);
+
+// Copy the ids of the channel's future jobs, in no particular order, into
+// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+//
+// # Safety
+// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+int32_t sv2_ffi_client_standard_channel_future_job_ids(const struct Sv2FfiClientStandardChannel *ch,
+                                                       uint32_t *out,
+                                                       uint32_t cap,
+                                                       uint32_t *needed);
+
+// The number of past jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_standard_channel_past_jobs_count(const struct Sv2FfiClientStandardChannel *ch);
+
+// Copy the ids of the channel's past jobs, in no particular order, into
+// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+//
+// # Safety
+// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+int32_t sv2_ffi_client_standard_channel_past_job_ids(const struct Sv2FfiClientStandardChannel *ch,
+                                                     uint32_t *out,
+                                                     uint32_t cap,
+                                                     uint32_t *needed);
+
+// The number of stale jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_standard_channel_stale_jobs_count(const struct Sv2FfiClientStandardChannel *ch);
+
+// Copy the ids of the channel's stale jobs, in no particular order, into
+// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+//
+// # Safety
+// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+int32_t sv2_ffi_client_standard_channel_stale_job_ids(const struct Sv2FfiClientStandardChannel *ch,
+                                                      uint32_t *out,
+                                                      uint32_t cap,
+                                                      uint32_t *needed);
 
 // Create an allocator for extranonces of `total_extranonce_len` bytes
 // (at most 32) that start with the `local_prefix_len` bytes at

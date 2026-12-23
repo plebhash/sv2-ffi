@@ -2,22 +2,26 @@
 //! `channels_sv2::client::extended::ExtendedChannel`.
 
 use binary_sv2::B032Owned;
+use channels_sv2::chain_tip::ChainTip;
 use channels_sv2::client::error::ExtendedChannelError;
-use channels_sv2::client::extended::ExtendedChannel;
+use channels_sv2::client::extended::{ExtendedChannel, ExtendedJob};
 use mining_sv2::SubmitSharesExtendedOwned;
 
 use crate::channels::client::{
-    client_accounting, client_share_status, error_code_str, from_chain_tip, lay_out_job, new_extended_job,
+    client_accounting, client_share_status, copy_ids, error_code_str, from_chain_tip, lay_out_job, new_extended_job,
     set_new_prev_hash, wire_prefix, wire_prefix_bytes, Sv2FfiChainTip, Sv2FfiClientChannelOpen,
     Sv2FfiClientExtendedJob, Sv2FfiClientShareAccounting,
 };
-use crate::channels::server::{hash_out, le_target, user_identity};
+use crate::channels::server::{chain_tip, hash_out, le_target, user_identity};
 use crate::channels::{
     SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID,
     SV2_FFI_ERR_CH_NTIME_START, SV2_FFI_ERR_CH_OTHER, SV2_FFI_ERR_CH_TARGET, SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE,
 };
-use crate::ffi::{guard, obj, obj_mut, output, ret};
-use crate::messages::{Sv2FfiNewExtendedMiningJob, Sv2FfiSetNewPrevHashMining, Sv2FfiSubmitSharesExtended};
+use crate::ffi::{guard, input, obj, obj_mut, output, ret};
+use crate::messages::{
+    owned_set_custom_mining_job, Sv2FfiNewExtendedMiningJob, Sv2FfiSetCustomMiningJob, Sv2FfiSetCustomMiningJobSuccess,
+    Sv2FfiSetNewPrevHashMining, Sv2FfiSubmitSharesExtended,
+};
 use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
 
 /// One client extended channel.  Opaque to C.
@@ -299,6 +303,42 @@ pub unsafe extern "C" fn sv2_ffi_client_extended_channel_on_set_new_prev_hash(
     })
 }
 
+/// Write `job` to `*out`, its byte fields into `buf`, as
+/// `sv2_ffi_client_extended_channel_active_job()` documents.
+fn job_record(
+    job: &ExtendedJob,
+    out: &mut Sv2FfiClientExtendedJob,
+    buf: &mut [u8],
+    needed: Option<&mut u32>,
+) -> Result<(), i32> {
+    let ntime_start = job.job_message.ntime_start.as_ref().copied();
+    let hashes = job.job_message.merkle_path.as_slice();
+    let (merkle_path, [coinbase_tx_prefix, coinbase_tx_suffix, extranonce_prefix]) = lay_out_job(
+        hashes,
+        [
+            job.job_message.coinbase_tx_prefix.as_bytes(),
+            job.job_message.coinbase_tx_suffix.as_bytes(),
+            job.extranonce_prefix.as_slice(),
+        ],
+        buf,
+        needed,
+    )?;
+    *out = Sv2FfiClientExtendedJob {
+        job_id: job.job_message.job_id,
+        has_ntime_start: ntime_start.is_some(),
+        ntime_start: ntime_start.unwrap_or(0),
+        version: job.job_message.version,
+        version_rolling_allowed: job.job_message.version_rolling_allowed,
+        merkle_path_count: hashes.len() as u8,
+        merkle_path,
+        coinbase_tx_prefix,
+        coinbase_tx_suffix,
+        extranonce_prefix,
+        target: job.target.to_le_bytes(),
+    };
+    Ok(())
+}
+
 /// Copy the channel's active job into `*out`, writing its variable length
 /// fields (`merkle_path`, `coinbase_tx_prefix`, `coinbase_tx_suffix`,
 /// `extranonce_prefix`) into the caller buffer `buf` (capacity `cap`) and
@@ -331,37 +371,12 @@ pub unsafe extern "C" fn sv2_ffi_client_extended_channel_active_job(
             }
             // SAFETY: forwarded to the caller
             let (ch, out, buf) = unsafe { (obj(ch)?, obj_mut(out)?, output(buf, cap as usize)?) };
-            let job = ch.inner.get_active_job().ok_or(SV2_FFI_ERR_CH_JOB_ID)?;
-            let ntime_start = job
-                .job_message
-                .ntime_start
-                .as_ref()
-                .copied()
-                .ok_or(SV2_FFI_ERR_CH_OTHER)?;
-
-            let hashes = job.job_message.merkle_path.as_slice();
-            let (merkle_path, [coinbase_tx_prefix, coinbase_tx_suffix, extranonce_prefix]) = lay_out_job(
-                hashes,
-                [
-                    job.job_message.coinbase_tx_prefix.as_bytes(),
-                    job.job_message.coinbase_tx_suffix.as_bytes(),
-                    job.extranonce_prefix.as_slice(),
-                ],
+            job_record(
+                ch.inner.get_active_job().ok_or(SV2_FFI_ERR_CH_JOB_ID)?,
+                out,
                 buf,
                 needed_out,
             )?;
-            *out = Sv2FfiClientExtendedJob {
-                job_id: job.job_message.job_id,
-                ntime_start,
-                version: job.job_message.version,
-                version_rolling_allowed: job.job_message.version_rolling_allowed,
-                merkle_path_count: hashes.len() as u8,
-                merkle_path,
-                coinbase_tx_prefix,
-                coinbase_tx_suffix,
-                extranonce_prefix,
-                target: job.target.to_le_bytes(),
-            };
             Ok(SV2_FFI_OK)
         })())
     })
@@ -465,6 +480,488 @@ pub unsafe extern "C" fn sv2_ffi_client_extended_channel_share_accounting(
             // SAFETY: forwarded to the caller
             let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
             *out = client_accounting(ch.inner.get_share_accounting());
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The `user_identity` the channel was opened with, written to `out`
+/// (capacity `cap`).  Returns its length, or `SV2_FFI_ERR_OVERFLOW`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must point at `cap` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_user_identity(
+    ch: *const Sv2FfiClientExtendedChannel,
+    out: *mut u8,
+    cap: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, output(out, cap as usize)?) };
+            let user = ch.inner.get_user_identity().as_bytes();
+            if user.len() > out.len() {
+                return Err(SV2_FFI_ERR_OVERFLOW);
+            }
+            out[..user.len()].copy_from_slice(user);
+            i32::try_from(user.len()).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}
+
+/// How many leading bytes of the channel's extranonce prefix are its
+/// upstream's, or `SV2_FFI_ERR_INVALID`: all of a prefix given as bytes,
+/// and the upstream part of one that came from an allocator
+/// (`sv2_ffi_client_extended_channel_new_with_allocator()`).
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_upstream_prefix_len(
+    ch: *const Sv2FfiClientExtendedChannel,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            Ok(unsafe { obj(ch)? }.inner.upstream_prefix_len() as i32)
+        })())
+    })
+}
+
+/// For a proxy whose own upstream changed its extranonce prefix: replace
+/// the upstream part of the channel's prefix with the `len` bytes at
+/// `upstream_prefix`.  A prefix that came from an allocator keeps the
+/// part the allocator added and its allocation; one given as bytes is
+/// replaced whole.  Jobs received before keep the bytes they were
+/// created under.  `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the result would
+/// be too long, leaving the channel unchanged.
+///
+/// # Safety
+/// `ch` must be a live channel and `upstream_prefix` must point at `len`
+/// readable bytes, or be NULL when `len` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_set_upstream_extranonce_prefix(
+    ch: *mut Sv2FfiClientExtendedChannel,
+    upstream_prefix: *const u8,
+    len: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, prefix) = unsafe { (obj_mut(ch)?, input(upstream_prefix, len as usize)?) };
+            ch.inner.set_upstream_extranonce_prefix(prefix).map_err(err)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// Set the channel's chain tip (`prev_hash`, 32 bytes as on the wire,
+/// `nbits`, `ntime_start`).  A first tip only initializes the channel, and
+/// the current one again changes nothing.  Another tip is a chain tip
+/// change: the jobs of the previous tip go stale.
+///
+/// # Safety
+/// `ch` must be a live channel and `prev_hash` must point at 32 readable
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_set_chain_tip(
+    ch: *mut Sv2FfiClientExtendedChannel,
+    prev_hash: *const u8,
+    nbits: u32,
+    ntime_start: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, tip): (_, ChainTip) = unsafe { (obj_mut(ch)?, chain_tip(prev_hash, nbits, ntime_start)?) };
+            ch.inner.set_chain_tip(tip);
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The channel's nominal hashrate, in hashes per second, written to `*out`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_nominal_hashrate(
+    ch: *const Sv2FfiClientExtendedChannel,
+    out: *mut f32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
+            *out = ch.inner.get_nominal_hashrate();
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// Shared by the job getters: write the job, or report that there is none.
+///
+/// # Safety
+/// As `sv2_ffi_client_extended_channel_future_job()`.
+unsafe fn job_out(
+    job: impl FnOnce(&ExtendedChannel) -> Option<&ExtendedJob>,
+    ch: *const Sv2FfiClientExtendedChannel,
+    out: *mut Sv2FfiClientExtendedJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let (ch, out, buf) = unsafe { (obj(ch)?, obj_mut(out)?, output(buf, cap as usize)?) };
+            job_record(job(&ch.inner).ok_or(SV2_FFI_ERR_CH_JOB_ID)?, out, buf, needed)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// As `sv2_ffi_client_extended_channel_active_job()`, for the future job
+/// `job_id`: one received without an `ntime_start`, which waits for its
+/// SetNewPrevHash.  `SV2_FFI_ERR_CH_JOB_ID` when there is none.
+///
+/// # Safety
+/// As `sv2_ffi_client_extended_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_future_job(
+    ch: *const Sv2FfiClientExtendedChannel,
+    job_id: u32,
+    out: *mut Sv2FfiClientExtendedJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    // SAFETY: forwarded to the caller
+    unsafe { job_out(|ch| ch.get_future_job(job_id), ch, out, buf, cap, needed) }
+}
+
+/// As `sv2_ffi_client_extended_channel_active_job()`, for the past job
+/// `job_id`: one that was active under the current chain tip, on which a
+/// share is still valid.
+///
+/// # Safety
+/// As `sv2_ffi_client_extended_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_past_job(
+    ch: *const Sv2FfiClientExtendedChannel,
+    job_id: u32,
+    out: *mut Sv2FfiClientExtendedJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    // SAFETY: forwarded to the caller
+    unsafe { job_out(|ch| ch.get_past_job(job_id), ch, out, buf, cap, needed) }
+}
+
+/// As `sv2_ffi_client_extended_channel_active_job()`, for the stale job
+/// `job_id`: one of a chain tip the channel has left, on which a share is
+/// `SV2_FFI_ERR_SHARE_STALE`.
+///
+/// # Safety
+/// As `sv2_ffi_client_extended_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_stale_job(
+    ch: *const Sv2FfiClientExtendedChannel,
+    job_id: u32,
+    out: *mut Sv2FfiClientExtendedJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    // SAFETY: forwarded to the caller
+    unsafe { job_out(|ch| ch.get_stale_job(job_id), ch, out, buf, cap, needed) }
+}
+
+/// The number of future jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_future_jobs_count(
+    ch: *const Sv2FfiClientExtendedChannel,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            i32::try_from(unsafe { obj(ch)? }.inner.get_future_jobs_count()).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}
+
+/// Copy the ids of the channel's future jobs, in no particular order, into
+/// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+/// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+/// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+/// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+///
+/// # Safety
+/// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+/// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_future_job_ids(
+    ch: *const Sv2FfiClientExtendedChannel,
+    out: *mut u32,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj(ch)? };
+            // SAFETY: forwarded to the caller
+            unsafe {
+                copy_ids(
+                    ch.inner.get_future_jobs().map(|(id, _)| id),
+                    ch.inner.get_future_jobs_count(),
+                    out,
+                    cap,
+                    needed,
+                )
+            }
+        })())
+    })
+}
+
+/// The number of past jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_past_jobs_count(
+    ch: *const Sv2FfiClientExtendedChannel,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            i32::try_from(unsafe { obj(ch)? }.inner.get_past_jobs_count()).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}
+
+/// Copy the ids of the channel's past jobs, in no particular order, into
+/// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+/// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+/// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+/// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+///
+/// # Safety
+/// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+/// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_past_job_ids(
+    ch: *const Sv2FfiClientExtendedChannel,
+    out: *mut u32,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj(ch)? };
+            // SAFETY: forwarded to the caller
+            unsafe {
+                copy_ids(
+                    ch.inner.get_past_jobs().map(|(id, _)| id),
+                    ch.inner.get_past_jobs_count(),
+                    out,
+                    cap,
+                    needed,
+                )
+            }
+        })())
+    })
+}
+
+/// The number of stale jobs the channel holds, or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_stale_jobs_count(
+    ch: *const Sv2FfiClientExtendedChannel,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            i32::try_from(unsafe { obj(ch)? }.inner.get_stale_jobs_count()).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}
+
+/// Copy the ids of the channel's stale jobs, in no particular order, into
+/// `out` (capacity `cap` ids).  When `cap` is below their number, sets
+/// `*needed` (if not NULL) to it and returns `SV2_FFI_ERR_OVERFLOW` without
+/// writing `out`; pass `NULL, 0, &needed` to ask for the count.  On
+/// `SV2_FFI_OK`, `*needed` (if not NULL) is the count written.
+///
+/// # Safety
+/// `ch` must be a live channel, `out` must point at `cap` writable ids (or
+/// be NULL when `cap` is 0), and `needed` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_stale_job_ids(
+    ch: *const Sv2FfiClientExtendedChannel,
+    out: *mut u32,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj(ch)? };
+            // SAFETY: forwarded to the caller
+            unsafe {
+                copy_ids(
+                    ch.inner.get_stale_jobs().map(|(id, _)| id),
+                    ch.inner.get_stale_jobs_count(),
+                    out,
+                    cap,
+                    needed,
+                )
+            }
+        })())
+    })
+}
+
+/// Whether the channel was opened as one that needs version rolling (1) or
+/// not (0), or `SV2_FFI_ERR_INVALID`.  A share is checked against its own
+/// job's `version_rolling_allowed`, whatever this says; a custom job
+/// declared through the channel advertises this value.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_is_version_rolling(
+    ch: *const Sv2FfiClientExtendedChannel,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            Ok(unsafe { obj(ch)? }.inner.is_version_rolling() as i32)
+        })())
+    })
+}
+
+/// The channel's whole extranonce size, prefix and rollable bytes, or
+/// `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_full_extranonce_size(
+    ch: *const Sv2FfiClientExtendedChannel,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            i32::try_from(unsafe { obj(ch)? }.inner.get_full_extranonce_size()).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}
+
+/// Set the channel's nominal hashrate, in hashes per second.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_set_nominal_hashrate(
+    ch: *mut Sv2FfiClientExtendedChannel,
+    hashrate: f32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            unsafe { obj_mut(ch)? }.inner.set_nominal_hashrate(hashrate);
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// For a Job Declaration Client, which learns of a new chain tip from its
+/// template provider and not from a mining SetNewPrevHash: move the channel
+/// to the tip `prev_hash` (32 bytes as on the wire), `nbits`,
+/// `ntime_start`.  The future jobs are dropped, and the active job and the
+/// past ones go stale, leaving the channel without an active job until the
+/// next one arrives.
+///
+/// # Safety
+/// `ch` must be a live channel and `prev_hash` must point at 32 readable
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_on_chain_tip_update(
+    ch: *mut Sv2FfiClientExtendedChannel,
+    prev_hash: *const u8,
+    nbits: u32,
+    ntime_start: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, tip) = unsafe { (obj_mut(ch)?, chain_tip(prev_hash, nbits, ntime_start)?) };
+            ch.inner.on_chain_tip_update(tip).map_err(err)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// For a Job Declaration Client: SetCustomMiningJob.Success for the
+/// SetCustomMiningJob it sent, which becomes the channel's active job under
+/// the id the upstream gave it; the previous active job retires to the
+/// past jobs.  The channel needs a chain tip (`SV2_FFI_ERR_CH_CHAIN_TIP`),
+/// and the job has to be the channel's and the one the reply answers:
+/// `SV2_FFI_ERR_CH_OTHER` for a `channel_id` that is not the channel's, a
+/// `request_id` that is not the reply's, or a `prev_hash`, `nbits` or
+/// `ntime_start` other than the tip's.  `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` is a job
+/// whose `coinbase_prefix` and the whole extranonce do not fit the coinbase
+/// scriptSig, and `SV2_FFI_ERR_CH_COINBASE` one whose `coinbase_tx_outputs`
+/// the crate cannot read.  The channel is left
+/// unchanged on an error.
+///
+/// # Safety
+/// `ch` must be a live channel, `job` must point at a record whose byte
+/// fields describe readable memory, and `success` must point at a record.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(
+    ch: *mut Sv2FfiClientExtendedChannel,
+    job: *const Sv2FfiSetCustomMiningJob,
+    success: *const Sv2FfiSetCustomMiningJobSuccess,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, job, success) = unsafe { (obj_mut(ch)?, owned_set_custom_mining_job(job)?, obj(success)?) };
+            let success = mining_sv2::SetCustomMiningJobSuccess {
+                channel_id: success.channel_id,
+                request_id: success.request_id,
+                job_id: success.job_id,
+            };
+            ch.inner.on_set_custom_mining_job_success(job, success).map_err(err)?;
             Ok(SV2_FFI_OK)
         })())
     })

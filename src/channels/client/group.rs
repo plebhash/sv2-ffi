@@ -9,11 +9,11 @@ use channels_sv2::client::error::GroupChannelError;
 use channels_sv2::client::group::GroupChannel;
 use mining_sv2::NewExtendedMiningJobOwned;
 
-use crate::channels::client::{lay_out_job, new_extended_job, set_new_prev_hash};
+use crate::channels::client::{copy_ids, lay_out_job, new_extended_job, set_new_prev_hash};
 use crate::channels::{SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID};
 use crate::ffi::{guard, obj, obj_mut, output, ret};
 use crate::messages::{Sv2FfiNewExtendedMiningJob, Sv2FfiSetNewPrevHashMining};
-use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
+use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
 
 /// A client-side group mining channel (`channels_sv2::client::group::GroupChannel`).
 /// Opaque to C.
@@ -57,41 +57,6 @@ fn copy_group_job(
         coinbase_tx_prefix,
         coinbase_tx_suffix,
     };
-    Ok(SV2_FFI_OK)
-}
-
-/// Copy `count` IDs into `out` (capacity `cap` elements), with the count in
-/// `needed` (when given) before the capacity check and nothing written when
-/// `out` is too short (`SV2_FFI_ERR_OVERFLOW`).
-///
-/// # Safety
-/// `out` must point at `cap` writable `u32` values (or be NULL when `cap` is
-/// 0).
-unsafe fn copy_ids<'a>(
-    ids: impl Iterator<Item = &'a u32>,
-    count: usize,
-    out: *mut u32,
-    cap: u32,
-    needed: Option<&mut u32>,
-) -> Result<i32, i32> {
-    if cap > 0 && out.is_null() {
-        return Err(SV2_FFI_ERR_INVALID);
-    }
-    let count_u32 = u32::try_from(count).map_err(|_| SV2_FFI_ERR_OVERFLOW)?;
-    if let Some(n) = needed {
-        *n = count_u32;
-    }
-    if count > cap as usize {
-        return Err(SV2_FFI_ERR_OVERFLOW);
-    }
-    if count > 0 {
-        // SAFETY: `out` is non-null (since `cap >= count > 0`) and the caller
-        // vouches for `cap` writable `u32` elements.
-        let dst = unsafe { core::slice::from_raw_parts_mut(out, count) };
-        for (slot, &id) in dst.iter_mut().zip(ids) {
-            *slot = id;
-        }
-    }
     Ok(SV2_FFI_OK)
 }
 
@@ -193,6 +158,18 @@ pub unsafe extern "C" fn sv2_ffi_client_group_channel_has_channel_id(
     guard(false, || {
         // SAFETY: forwarded to the caller
         unsafe { ch.as_ref() }.is_some_and(|ch| ch.inner.has_channel_id(channel_id))
+    })
+}
+
+/// Whether the group has no channel (true if `ch` is NULL).
+///
+/// # Safety
+/// `ch` must be NULL or a live group channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_group_channel_is_empty(ch: *const Sv2FfiClientGroupChannel) -> bool {
+    guard(true, || {
+        // SAFETY: forwarded to the caller
+        unsafe { ch.as_ref() }.map_or(true, |ch| ch.inner.is_empty())
     })
 }
 

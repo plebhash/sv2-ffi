@@ -1498,6 +1498,215 @@ static void test_template_jobs(void) {
 	sv2_ffi_extranonce_allocator_free(a);
 }
 
+// The jobs a client channel holds, by their state (future, past, stale),
+// and the rest of what a client channel can be asked and told.
+static void test_client_job_views(void) {
+	static const uint8_t prefix[4] = {0xaa, 0xbb, 0x00, 0x01};
+	static const uint8_t reward_outputs[] = {
+		1, 0, 0xf2, 0x05, 0x2a, 0x01, 0, 0, 0, 22, 0, 20, 235, 225, 183, 220, 194,
+		147, 204, 170, 14, 231, 67, 168, 111, 137, 223, 130, 88, 194, 8, 252,
+	};
+	static const uint8_t coinbase_prefix[] = {82, 0};
+	uint8_t easy[32], buf[1024], tip_a[32] = {0xa}, tip_b[32] = {0xb}, long_pfx[40] = {0};
+	char user[32];
+	struct Sv2FfiClientExtendedChannel *ext;
+	struct Sv2FfiClientStandardChannel *std;
+	struct Sv2FfiClientGroupChannel *grp;
+	Sv2FfiClientChannelOpen o;
+	Sv2FfiNewExtendedMiningJob mj;
+	Sv2FfiNewMiningJob nmj;
+	Sv2FfiSetNewPrevHashMining snp;
+	Sv2FfiSetCustomMiningJob custom;
+	Sv2FfiSetCustomMiningJobSuccess success;
+	Sv2FfiClientExtendedJob job;
+	Sv2FfiClientStandardJob sjob;
+	uint32_t ids[4], needed = 99;
+	int32_t status = 99;
+	float f = 0;
+
+	memset(easy, 0xff, sizeof(easy));
+	memset(&o, 0, sizeof(o));
+	o.channel_id = 7;
+	o.user_identity = bytes("miner", 5);
+	o.nominal_hash_rate = 1.0e6f;
+	o.target = easy;
+	o.extranonce_prefix = bytes(prefix, sizeof(prefix));
+	o.extranonce_size = 8;
+	ext = sv2_ffi_client_extended_channel_new(&o, &status);
+	std = sv2_ffi_client_standard_channel_new(&o, &status);
+	grp = sv2_ffi_client_group_channel_new(1);
+	CHECK(ext != NULL && std != NULL && grp != NULL);
+	if (!ext || !std || !grp) return;
+
+	CHECK(sv2_ffi_client_group_channel_is_empty(grp));
+	CHECK(sv2_ffi_client_group_channel_is_empty(NULL));
+	CHECK_EQ(sv2_ffi_client_group_channel_add_channel_id(grp, 7, 12), SV2_FFI_OK);
+	CHECK(!sv2_ffi_client_group_channel_is_empty(grp));
+
+	// what the channels were opened with
+	CHECK_EQ(sv2_ffi_client_extended_channel_user_identity(ext, (uint8_t *)user, sizeof(user)), 5);
+	CHECK(memcmp(user, "miner", 5) == 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_user_identity(ext, (uint8_t *)user, 2), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(sv2_ffi_client_extended_channel_user_identity(NULL, (uint8_t *)user, 5), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_user_identity(std, (uint8_t *)user, sizeof(user)), 5);
+	CHECK_EQ(sv2_ffi_client_extended_channel_upstream_prefix_len(ext), 4);
+	CHECK_EQ(sv2_ffi_client_extended_channel_upstream_prefix_len(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_upstream_prefix_len(std), 4);
+	CHECK_EQ(sv2_ffi_client_extended_channel_is_version_rolling(ext), 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_is_version_rolling(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_full_extranonce_size(ext), 12);
+	CHECK_EQ(sv2_ffi_client_extended_channel_full_extranonce_size(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_nominal_hashrate(ext, &f), SV2_FFI_OK);
+	CHECK(f == 1.0e6f);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_nominal_hashrate(ext, 2.0e6f), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_nominal_hashrate(ext, &f), SV2_FFI_OK);
+	CHECK(f == 2.0e6f);
+	CHECK_EQ(sv2_ffi_client_extended_channel_nominal_hashrate(ext, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_nominal_hashrate(NULL, 1.0f), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_nominal_hashrate(std, &f), SV2_FFI_OK);
+	CHECK(f == 1.0e6f);
+
+	// a future job, by its id and among the future ones
+	memset(&mj, 0, sizeof(mj));
+	mj.channel_id = 7;
+	mj.job_id = 1;
+	mj.version = 0x20000000;
+	mj.version_rolling_allowed = true;
+	mj.merkle_path = bytes(NULL, 0);
+	mj.coinbase_tx_prefix = bytes(cb_prefix, sizeof(cb_prefix));
+	mj.coinbase_tx_suffix = bytes(cb_suffix, sizeof(cb_suffix));
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_jobs_count(ext), 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_new_extended_mining_job(ext, &mj), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_jobs_count(ext), 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_jobs_count(NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_job_ids(ext, NULL, 0, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK_EQ(needed, 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_job_ids(ext, ids, 4, &needed), SV2_FFI_OK);
+	CHECK(needed == 1 && ids[0] == 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_job_ids(NULL, ids, 4, &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_job(ext, 1, &job, NULL, 0, &needed), SV2_FFI_ERR_OVERFLOW);
+	CHECK(needed > 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_job(ext, 1, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK(job.job_id == 1 && !job.has_ntime_start);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_job(ext, 2, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_job(ext, 1, NULL, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_future_job(NULL, 1, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_INVALID);
+
+	// activated, then replaced by another under the same tip: a past job
+	memset(&snp, 0, sizeof(snp));
+	snp.channel_id = 7;
+	snp.job_id = 1;
+	memcpy(snp.prev_hash, tip_a, 32);
+	snp.ntime_start = 1700000000;
+	snp.nbits = 0x1d00ffff;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_new_prev_hash(ext, &snp), SV2_FFI_OK);
+	// the tip the channel is on already changes nothing
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_chain_tip(ext, tip_a, 0x1d00ffff, 1700000000), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_active_job(ext, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK(job.job_id == 1 && job.has_ntime_start && job.ntime_start == 1700000000);
+	mj.job_id = 2;
+	mj.has_ntime_start = true;
+	mj.ntime_start = 1700000000;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_new_extended_mining_job(ext, &mj), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_jobs_count(ext), 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_job_ids(ext, ids, 4, &needed), SV2_FFI_OK);
+	CHECK(needed == 1 && ids[0] == 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_job(ext, 1, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK_EQ(job.job_id, 1);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_job(ext, 2, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_stale_jobs_count(ext), 0);
+
+	// a Job Declaration Client is told of a new tip: everything goes stale
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_chain_tip_update(ext, tip_b, 0x1d00ffff, 1700000600), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_chain_tip_update(ext, NULL, 0x1d00ffff, 1700000600), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_chain_tip_update(NULL, tip_b, 0x1d00ffff, 1700000600), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_active_job(ext, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_past_jobs_count(ext), 0);
+	CHECK_EQ(sv2_ffi_client_extended_channel_stale_jobs_count(ext), 2);
+	CHECK_EQ(sv2_ffi_client_extended_channel_stale_job_ids(ext, ids, 4, &needed), SV2_FFI_OK);
+	CHECK(needed == 2 && ids[0] + ids[1] == 3);
+	CHECK_EQ(sv2_ffi_client_extended_channel_stale_job(ext, 2, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK_EQ(job.job_id, 2);
+	CHECK_EQ(sv2_ffi_client_extended_channel_stale_job(ext, 9, &job, buf, sizeof(buf), &needed), SV2_FFI_ERR_CH_JOB_ID);
+
+	// its own custom job, once the upstream accepted it
+	memset(&custom, 0, sizeof(custom));
+	custom.channel_id = 7;
+	custom.request_id = 1;
+	custom.token = bytes("t", 1);
+	custom.version = 0x20000000;
+	memcpy(custom.prev_hash, tip_b, 32);
+	custom.ntime_start = 1700000600;
+	custom.nbits = 0x1d00ffff;
+	custom.coinbase_tx_version = 2;
+	custom.coinbase_prefix = bytes(coinbase_prefix, sizeof(coinbase_prefix));
+	custom.coinbase_tx_input_n_sequence = 0xffffffff;
+	custom.coinbase_tx_outputs = bytes(reward_outputs, sizeof(reward_outputs));
+	custom.merkle_path = bytes(NULL, 0);
+	success.channel_id = 7;
+	success.request_id = 1;
+	success.job_id = 77;
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(ext, &custom, &success), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_active_job(ext, &job, buf, sizeof(buf), &needed), SV2_FFI_OK);
+	CHECK_EQ(job.job_id, 77);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(ext, NULL, &success), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(ext, &custom, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_on_set_custom_mining_job_success(NULL, &custom, &success),
+	         SV2_FFI_ERR_INVALID);
+
+	// the upstream part of the prefix
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_upstream_extranonce_prefix(ext, prefix, sizeof(prefix)), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_upstream_extranonce_prefix(ext, long_pfx, sizeof(long_pfx)),
+	         SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_upstream_extranonce_prefix(ext, NULL, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_upstream_extranonce_prefix(NULL, prefix, 4), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_upstream_extranonce_prefix(std, prefix, sizeof(prefix)), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_chain_tip(ext, NULL, 0x1d00ffff, 1), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_extended_channel_set_chain_tip(NULL, tip_a, 0x1d00ffff, 1), SV2_FFI_ERR_INVALID);
+
+	// the standard channel's jobs, the same way
+	memset(&nmj, 0, sizeof(nmj));
+	nmj.channel_id = 7;
+	nmj.job_id = 1;
+	nmj.version = 0x20000000;
+	memset(nmj.merkle_root, 0x33, 32);
+	CHECK_EQ(sv2_ffi_client_standard_channel_on_new_mining_job(std, &nmj), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_jobs_count(std), 1);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job_ids(std, ids, 4, &needed), SV2_FFI_OK);
+	CHECK(needed == 1 && ids[0] == 1);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job(std, 1, &sjob), SV2_FFI_OK);
+	CHECK(sjob.job_id == 1 && !sjob.has_ntime_start);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job(std, 2, &sjob), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job(std, 1, NULL), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_future_job(NULL, 1, &sjob), SV2_FFI_ERR_INVALID);
+	snp.job_id = 1;
+	memcpy(snp.prev_hash, tip_a, 32);
+	snp.ntime_start = 1700000000;
+	CHECK_EQ(sv2_ffi_client_standard_channel_on_set_new_prev_hash(std, &snp), SV2_FFI_OK);
+	nmj.job_id = 2;
+	nmj.has_ntime_start = true;
+	nmj.ntime_start = 1700000000;
+	CHECK_EQ(sv2_ffi_client_standard_channel_on_new_mining_job(std, &nmj), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_jobs_count(std), 1);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_job_ids(std, ids, 4, &needed), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_job(std, 1, &sjob), SV2_FFI_OK);
+	CHECK(sjob.job_id == 1 && sjob.has_ntime_start);
+	// another tip: the jobs of the first go stale
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_chain_tip(std, tip_b, 0x1d00ffff, 1700000600), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_set_chain_tip(std, NULL, 0x1d00ffff, 1700000600), SV2_FFI_ERR_INVALID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_past_jobs_count(std), 0);
+	CHECK_EQ(sv2_ffi_client_standard_channel_stale_jobs_count(std), 2);
+	CHECK_EQ(sv2_ffi_client_standard_channel_stale_job_ids(std, ids, 4, &needed), SV2_FFI_OK);
+	CHECK_EQ(needed, 2);
+	CHECK_EQ(sv2_ffi_client_standard_channel_stale_job(std, 2, &sjob), SV2_FFI_OK);
+	CHECK_EQ(sv2_ffi_client_standard_channel_stale_job(std, 9, &sjob), SV2_FFI_ERR_CH_JOB_ID);
+	CHECK_EQ(sv2_ffi_client_standard_channel_stale_jobs_count(NULL), SV2_FFI_ERR_INVALID);
+
+	sv2_ffi_client_group_channel_free(grp);
+	sv2_ffi_client_extended_channel_free(ext);
+	sv2_ffi_client_standard_channel_free(std);
+}
+
 // A server that acknowledges on its own clock opens its channels with a
 // batch size of 0, and closes the batch when it is time.
 static void test_partial_share_batch(void) {
@@ -2360,6 +2569,7 @@ int main(void) {
 	test_tip_memory();
 	test_seen_shares_bounds();
 	test_template_jobs();
+	test_client_job_views();
 	test_standard_channel();
 	test_client_extended_channel();
 	test_client_standard_channel();
