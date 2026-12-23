@@ -79,6 +79,10 @@ fuzz_target!(|data: &[u8]| {
             share_batch_size: 1 + (flags as u32 >> 4),
             expected_shares_per_minute: 6.0,
             max_past_jobs: (flags as u32 >> 1) & 7,
+            pool_tag: Sv2FfiBytes {
+                data: core::ptr::null(),
+                len: 0,
+            },
             no_version_rolling: flags & 0x08 != 0,
         };
         let mut status = 0;

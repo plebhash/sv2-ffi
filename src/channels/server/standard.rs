@@ -8,14 +8,22 @@ use channels_sv2::server::jobs::error::JobFactoryError;
 use channels_sv2::server::standard::StandardChannel;
 use mining_sv2::SubmitSharesStandardOwned;
 
-use crate::channels::server::{accounting, chain_tip, hash_out, le_target, prebuilt, share_status, user_identity};
+use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
+use crate::channels::server::{
+    accounting, chain_tip, hash_out, le_target, outputs, prebuilt, share_status, standard_job_out, tag, user_identity,
+    Sv2FfiGroupChannel, Sv2FfiServerStandardJob,
+};
 use crate::channels::{
     alloc_err, Sv2FfiChannelOpen, Sv2FfiExtranonceAllocator, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
-    SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_JOB_ID, SV2_FFI_ERR_CH_MAX_TARGET,
-    SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_NTIME_START, SV2_FFI_ERR_CH_OTHER, SV2_FFI_ERR_CH_TARGET,
+    SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID,
+    SV2_FFI_ERR_CH_MAX_TARGET, SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_NTIME_START, SV2_FFI_ERR_CH_OTHER,
+    SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE, SV2_FFI_ERR_CH_TARGET,
 };
-use crate::ffi::{guard, obj, obj_mut, output, ret};
-use crate::messages::Sv2FfiSubmitSharesStandard;
+use crate::ffi::{guard, input, obj, obj_mut, output, ret, Sv2FfiBytes};
+use crate::messages::{
+    owned_new_template, owned_set_new_prev_hash_template, Sv2FfiNewTemplate, Sv2FfiSetNewPrevHashTemplate,
+    Sv2FfiSubmitSharesStandard,
+};
 use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
 
 /// One standard channel.  Opaque to C.
@@ -33,8 +41,12 @@ fn err(e: StandardChannelError) -> i32 {
         StandardChannelError::JobIdNotFound | StandardChannelError::TemplateIdNotFound => SV2_FFI_ERR_CH_JOB_ID,
         StandardChannelError::ChainTipNotSet => SV2_FFI_ERR_CH_CHAIN_TIP,
         StandardChannelError::JobNtimeStartBelowChainTip => SV2_FFI_ERR_CH_NTIME_START,
-        StandardChannelError::JobFactoryError(JobFactoryError::InvalidPrebuiltCoinbase) => SV2_FFI_ERR_CH_COINBASE,
-        _ => SV2_FFI_ERR_CH_OTHER,
+        StandardChannelError::ExtranoncePrefixTooLarge => SV2_FFI_ERR_CH_EXTRANONCE_SIZE,
+        StandardChannelError::ScriptSigSizeTooLarge
+        | StandardChannelError::JobFactoryError(JobFactoryError::ScriptSigSizeTooLarge) => {
+            SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE
+        }
+        StandardChannelError::JobFactoryError(_) | StandardChannelError::StandardJobError(_) => SV2_FFI_ERR_CH_COINBASE,
     }
 }
 
@@ -43,24 +55,47 @@ fn err(e: StandardChannelError) -> i32 {
 unsafe fn new(
     allocator: *mut Sv2FfiExtranonceAllocator,
     o: *const Sv2FfiChannelOpen,
+    // for a Job Declaration Client: whether it has a pool tag, and its own
+    job_declaration_client: Option<(bool, String)>,
 ) -> Result<Sv2FfiStandardChannel, i32> {
     // SAFETY: forwarded to the caller
     let (a, o) = unsafe { (obj_mut(allocator)?, obj(o)?) };
     // SAFETY: forwarded to the caller
     let (user, max_target) = unsafe { (user_identity(&o.user_identity)?, le_target(o.max_target)?) };
+    // a Job Declaration Client without a pool tag does not have the field read
+    let pool_tag = match job_declaration_client {
+        Some((false, _)) => String::new(),
+        // SAFETY: forwarded to the caller
+        _ => unsafe { tag(&o.pool_tag)? },
+    };
     let prefix = a.inner.allocate_standard().map_err(alloc_err)?;
+    let max_past_jobs = (o.max_past_jobs != 0).then_some(o.max_past_jobs as usize);
     // an error drops the prefix, which stays reserved like a freed channel's
-    let inner = StandardChannel::new_for_pool(
-        o.channel_id,
-        user,
-        prefix,
-        max_target,
-        o.nominal_hash_rate,
-        o.share_batch_size as usize,
-        o.expected_shares_per_minute,
-        String::new(),
-        (o.max_past_jobs != 0).then_some(o.max_past_jobs as usize),
-    )
+    let inner = match job_declaration_client {
+        None => StandardChannel::new_for_pool(
+            o.channel_id,
+            user,
+            prefix,
+            max_target,
+            o.nominal_hash_rate,
+            o.share_batch_size as usize,
+            o.expected_shares_per_minute,
+            pool_tag,
+            max_past_jobs,
+        ),
+        Some((has_pool_tag, miner_tag)) => StandardChannel::new_for_job_declaration_client(
+            o.channel_id,
+            user,
+            prefix,
+            max_target,
+            o.nominal_hash_rate,
+            o.share_batch_size as usize,
+            o.expected_shares_per_minute,
+            has_pool_tag.then_some(pool_tag),
+            miner_tag,
+            max_past_jobs,
+        ),
+    }
     .map_err(err)?;
     Ok(Sv2FfiStandardChannel { inner })
 }
@@ -87,7 +122,7 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_new(
 ) -> *mut Sv2FfiStandardChannel {
     guard(core::ptr::null_mut(), || {
         // SAFETY: forwarded to the caller
-        let r = unsafe { new(allocator, o) };
+        let r = unsafe { new(allocator, o, None) };
         let (p, s) = match r {
             Ok(ch) => (Box::into_raw(Box::new(ch)), SV2_FFI_OK),
             Err(e) => (core::ptr::null_mut(), e),
@@ -402,6 +437,501 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_close_partial_share_batch(ch: 
             // SAFETY: forwarded to the caller
             let ch = unsafe { obj_mut(ch)? };
             Ok(ch.inner.close_partial_share_batch() as i32)
+        })())
+    })
+}
+
+/// Open a standard channel as a Job Declaration Client does for a
+/// downstream: as `sv2_ffi_standard_channel_new()`, with the coinbases the
+/// crate builds from templates tagged `Sv2/<pool tag>/<miner tag>/`.
+/// `has_pool_tag` says whether `o.pool_tag` is given at all (it is not
+/// read otherwise), and
+/// `miner_tag` (`miner_tag_len` bytes of UTF-8) is the client's own.
+///
+/// # Safety
+/// As `sv2_ffi_standard_channel_new()`; `miner_tag` must point at
+/// `miner_tag_len` readable bytes, or be NULL when that is 0.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_new_for_job_declaration_client(
+    allocator: *mut Sv2FfiExtranonceAllocator,
+    o: *const Sv2FfiChannelOpen,
+    has_pool_tag: bool,
+    miner_tag: *const u8,
+    miner_tag_len: u32,
+    status: *mut i32,
+) -> *mut Sv2FfiStandardChannel {
+    guard(core::ptr::null_mut(), || {
+        let r = (|| {
+            // SAFETY: forwarded to the caller
+            let miner_tag = unsafe { input(miner_tag, miner_tag_len as usize)? };
+            // SAFETY: the slice is readable
+            let miner_tag = unsafe { tag(&Sv2FfiBytes::from_slice(miner_tag))? };
+            // SAFETY: forwarded to the caller
+            unsafe { new(allocator, o, Some((has_pool_tag, miner_tag))) }
+        })();
+        let (p, s) = match r {
+            Ok(ch) => (Box::into_raw(Box::new(ch)), SV2_FFI_OK),
+            Err(e) => (core::ptr::null_mut(), e),
+        };
+        // SAFETY: forwarded to the caller
+        if let Ok(status) = unsafe { obj_mut(status) } {
+            *status = s;
+        }
+        p
+    })
+}
+
+/// The `user_identity` the channel was opened with, written to `out`
+/// (capacity `cap`).  Returns its length, or `SV2_FFI_ERR_OVERFLOW`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must point at `cap` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_user_identity(
+    ch: *const Sv2FfiStandardChannel,
+    out: *mut u8,
+    cap: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, output(out, cap as usize)?) };
+            let user = ch.inner.get_user_identity().as_bytes();
+            if user.len() > out.len() {
+                return Err(SV2_FFI_ERR_OVERFLOW);
+            }
+            out[..user.len()].copy_from_slice(user);
+            Ok(user.len() as i32)
+        })())
+    })
+}
+
+/// The channel's chain tip, written to `*out`, or `SV2_FFI_ERR_CH_CHAIN_TIP`
+/// before it has one.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_chain_tip(
+    ch: *const Sv2FfiStandardChannel,
+    out: *mut Sv2FfiChainTip,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
+            *out = from_chain_tip(ch.inner.get_chain_tip().ok_or(SV2_FFI_ERR_CH_CHAIN_TIP)?);
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The share rate the channel was opened with (`expected_shares_per_minute`),
+/// written to `*out`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_shares_per_minute(
+    ch: *const Sv2FfiStandardChannel,
+    out: *mut f32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
+            *out = ch.inner.get_shares_per_minute();
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The channel's nominal hashrate, as given at open or by the last
+/// UpdateChannel or `sv2_ffi_standard_channel_set_nominal_hashrate()`,
+/// written to `*out`.
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_nominal_hashrate(
+    ch: *const Sv2FfiStandardChannel,
+    out: *mut f32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, obj_mut(out)?) };
+            *out = ch.inner.get_nominal_hashrate();
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// Set the channel's nominal hashrate, as a server's vardiff does, without
+/// deriving a target from it: the channel's target stays as it is.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_set_nominal_hashrate(
+    ch: *mut Sv2FfiStandardChannel,
+    hashrate: f32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            unsafe { obj_mut(ch)? }.inner.set_nominal_hashrate(hashrate);
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// Mark whether the channel's hashrate estimate has settled, for the
+/// caller's own vardiff to read back; the crate only keeps the flag.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_set_stable_hashrate(
+    ch: *mut Sv2FfiStandardChannel,
+    stable: bool,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            unsafe { obj_mut(ch)? }.inner.set_stable_hashrate(stable);
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The flag `sv2_ffi_standard_channel_set_stable_hashrate()` keeps: 1 or 0,
+/// or `SV2_FFI_ERR_INVALID`.
+///
+/// # Safety
+/// `ch` must be a live channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_stable_hashrate(ch: *const Sv2FfiStandardChannel) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            Ok(unsafe { obj(ch)? }.inner.get_stable_hashrate() as i32)
+        })())
+    })
+}
+
+/// The `max_target` most recently accepted for the channel, at open or by
+/// the last UpdateChannel, written to `out` (32 bytes, as on the wire).
+///
+/// # Safety
+/// `ch` must be a live channel and `out` must point at 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_requested_max_target(
+    ch: *const Sv2FfiStandardChannel,
+    out: *mut u8,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, out) = unsafe { (obj(ch)?, output(out, 32)?) };
+            out.copy_from_slice(&ch.inner.get_requested_max_target().to_le_bytes());
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// SetExtranoncePrefix: give the channel a new prefix from `allocator`.
+/// The jobs that follow use it; the ones created before keep theirs, and
+/// shares on them are validated with it.  The previous prefix is not
+/// released here: the channel keeps it for as long as a job created under
+/// it can take shares.  `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the new prefix
+/// would exceed 32 bytes, and `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when it would
+/// not fit the coinbase scriptSig; the channel is left unchanged, and the
+/// prefix that was allocated stays reserved like a freed channel's.  When
+/// the allocator itself refuses (`SV2_FFI_ERR_CH_CAPACITY`) nothing was
+/// allocated.  Read the new prefix
+/// with `sv2_ffi_standard_channel_extranonce_prefix()`.
+///
+/// # Safety
+/// `ch` must be a live channel and `allocator` a live allocator.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_set_extranonce_prefix(
+    ch: *mut Sv2FfiStandardChannel,
+    allocator: *mut Sv2FfiExtranonceAllocator,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, a) = unsafe { (obj_mut(ch)?, obj_mut(allocator)?) };
+            let prefix = a.inner.allocate_standard().map_err(alloc_err)?;
+            ch.inner.set_extranonce_prefix(prefix).map_err(err)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// For a proxy whose own upstream changed its extranonce prefix: replace
+/// the upstream part of the channel's prefix with the `len` bytes at
+/// `upstream_prefix`, keeping the part the allocator added and the
+/// allocation itself.  Jobs created before keep the bytes they were
+/// created under.  The channel is left unchanged when the whole extranonce
+/// would exceed 32 bytes (`SV2_FFI_ERR_CH_EXTRANONCE_SIZE`) or would not
+/// fit the coinbase scriptSig (`SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE`).  A channel
+/// in a group whose full extranonce size changes with it has to be
+/// registered with the group again.
+///
+/// # Safety
+/// `ch` must be a live channel and `upstream_prefix` must point at `len`
+/// readable bytes, or be NULL when `len` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_set_upstream_extranonce_prefix(
+    ch: *mut Sv2FfiStandardChannel,
+    upstream_prefix: *const u8,
+    len: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, prefix) = unsafe { (obj_mut(ch)?, input(upstream_prefix, len as usize)?) };
+            ch.inner.set_upstream_extranonce_prefix(prefix).map_err(err)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// The id of the future job the channel built from the template
+/// `template_id`, written to `*job_id`, or `SV2_FFI_ERR_CH_JOB_ID` when it
+/// has none.
+///
+/// # Safety
+/// `ch` must be a live channel and `job_id` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_future_job_id_from_template_id(
+    ch: *const Sv2FfiStandardChannel,
+    template_id: u64,
+    job_id: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, job_id) = unsafe { (obj(ch)?, obj_mut(job_id)?) };
+            *job_id = ch
+                .inner
+                .get_future_job_id_from_template_id(template_id)
+                .ok_or(SV2_FFI_ERR_CH_JOB_ID)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// Shared by the job getters: write the job, or report that there is none.
+///
+/// # Safety
+/// As `sv2_ffi_standard_channel_active_job()`.
+unsafe fn job_out(
+    job: impl FnOnce(&StandardChannel) -> Option<&channels_sv2::server::jobs::standard::StandardJob>,
+    ch: *const Sv2FfiStandardChannel,
+    out: *mut Sv2FfiServerStandardJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let mut needed = unsafe { needed.as_mut() };
+            if let Some(n) = needed.as_mut() {
+                **n = 0;
+            }
+            // SAFETY: forwarded to the caller
+            let (ch, out, buf) = unsafe { (obj(ch)?, obj_mut(out)?, output(buf, cap as usize)?) };
+            standard_job_out(job(&ch.inner).ok_or(SV2_FFI_ERR_CH_JOB_ID)?, out, buf, needed)
+        })())
+    })
+}
+
+/// Copy the channel's active job into `*out`, writing its byte fields into
+/// the caller buffer `buf` (capacity `cap`) and pointing the `Sv2FfiBytes`
+/// fields of `*out` there.  Its `merkle_root` is that of the NewMiningJob
+/// to send for it.
+///
+/// Returns `SV2_FFI_ERR_CH_JOB_ID` when no job is active.  When `cap` is
+/// smaller than the bytes needed, sets `*needed` (if not NULL) to the
+/// required capacity and returns `SV2_FFI_ERR_OVERFLOW` without writing
+/// `buf` or `*out`; pass `NULL, 0, &needed` to ask for the size.  On
+/// `SV2_FFI_OK`, `*needed` (if not NULL) is the bytes written.
+///
+/// # Safety
+/// `ch` must be a live channel, `out` must be writable, `buf` must point at
+/// `cap` writable bytes (or be NULL when `cap` is 0), and `needed` must be
+/// NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_active_job(
+    ch: *const Sv2FfiStandardChannel,
+    out: *mut Sv2FfiServerStandardJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    // SAFETY: forwarded to the caller
+    unsafe { job_out(|ch| ch.get_active_job(), ch, out, buf, cap, needed) }
+}
+
+/// As `sv2_ffi_standard_channel_active_job()`, for the future job `job_id`.
+///
+/// # Safety
+/// As `sv2_ffi_standard_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_future_job(
+    ch: *const Sv2FfiStandardChannel,
+    job_id: u32,
+    out: *mut Sv2FfiServerStandardJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    // SAFETY: forwarded to the caller
+    unsafe { job_out(|ch| ch.get_future_job(job_id), ch, out, buf, cap, needed) }
+}
+
+/// As `sv2_ffi_standard_channel_active_job()`, for the past job `job_id`:
+/// one that was active under the current chain tip and still takes shares.
+///
+/// # Safety
+/// As `sv2_ffi_standard_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_past_job(
+    ch: *const Sv2FfiStandardChannel,
+    job_id: u32,
+    out: *mut Sv2FfiServerStandardJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    // SAFETY: forwarded to the caller
+    unsafe { job_out(|ch| ch.get_past_job(job_id), ch, out, buf, cap, needed) }
+}
+
+/// As `sv2_ffi_standard_channel_active_job()`, for the stale job `job_id`:
+/// one of a chain tip the channel has left, on which a share is
+/// `SV2_FFI_ERR_SHARE_STALE`.
+///
+/// # Safety
+/// As `sv2_ffi_standard_channel_active_job()`.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_stale_job(
+    ch: *const Sv2FfiStandardChannel,
+    job_id: u32,
+    out: *mut Sv2FfiServerStandardJob,
+    buf: *mut u8,
+    cap: u32,
+    needed: *mut u32,
+) -> i32 {
+    // SAFETY: forwarded to the caller
+    unsafe { job_out(|ch| ch.get_stale_job(job_id), ch, out, buf, cap, needed) }
+}
+
+/// NewTemplate: have the crate build the channel's job from `template`,
+/// adding `coinbase_reward_outputs` (`coinbase_reward_outputs_len` bytes:
+/// the consensus serialization of the outputs that pay the reward, their
+/// count first) to the template's own.  A future template gives a future
+/// job, found again with
+/// `sv2_ffi_standard_channel_future_job_id_from_template_id()` and activated
+/// by `sv2_ffi_standard_channel_on_set_new_prev_hash()`.  Any other needs
+/// the chain tip (`SV2_FFI_ERR_CH_CHAIN_TIP`) and becomes the active job,
+/// the previous one retiring to the past jobs.  Read the job to send with
+/// `sv2_ffi_standard_channel_active_job()` or `_future_job()`.
+/// `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` is a template whose `coinbase_prefix`
+/// does not leave the scriptSig room for the extranonce and the tags.  The
+/// reward outputs have to add up to the template's
+/// `coinbase_tx_value_remaining`, which is the caller's to ensure:
+/// `SV2_FFI_ERR_CH_COINBASE` otherwise, as for outputs of the template the
+/// crate cannot read.  The crate adds the values up without a check: values
+/// that pass 64 bits together wrap, or make the call `SV2_FFI_ERR_INTERNAL`
+/// in a build with overflow checks.  Only for a server that sends this channel standard
+/// jobs: for the extended job of a group the channel is in, use
+/// `sv2_ffi_standard_channel_on_group_channel_job()`.
+///
+/// # Safety
+/// `ch` must be a live channel, `template` must point at a record whose
+/// byte fields describe readable memory, and `coinbase_reward_outputs`
+/// must point at `coinbase_reward_outputs_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_on_new_template(
+    ch: *mut Sv2FfiStandardChannel,
+    template: *const Sv2FfiNewTemplate,
+    coinbase_reward_outputs: *const u8,
+    coinbase_reward_outputs_len: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, template, outputs) = unsafe {
+                (
+                    obj_mut(ch)?,
+                    owned_new_template(template)?,
+                    outputs(coinbase_reward_outputs, coinbase_reward_outputs_len)?,
+                )
+            };
+            ch.inner.on_new_template(template, outputs).map_err(err)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// SetNewPrevHash of the template distribution protocol: the future job
+/// built from the template `template_id` of `m` becomes the active job
+/// under the new chain tip, as `sv2_ffi_standard_channel_activate_job()`
+/// does for a job id, with what is said there about the tips a channel
+/// remembers.  `SV2_FFI_ERR_CH_JOB_ID` when the channel has future jobs and
+/// none from that template, the channel staying as it was.  Otherwise the
+/// past jobs are cleared.  When
+/// the channel has no future job at all the tip is taken all the same and
+/// the call succeeds: the active job and the past ones go stale, and the
+/// channel has no active job until the next one.
+///
+/// # Safety
+/// `ch` must be a live channel and `m` must point at a record.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_on_set_new_prev_hash(
+    ch: *mut Sv2FfiStandardChannel,
+    m: *const Sv2FfiSetNewPrevHashTemplate,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, m) = unsafe { (obj_mut(ch)?, owned_set_new_prev_hash_template(m)?) };
+            ch.inner.on_set_new_prev_hash(m).map_err(err)?;
+            Ok(SV2_FFI_OK)
+        })())
+    })
+}
+
+/// Take the job `job_id` of `group`, its active job or one of its future
+/// ones, as this channel's: for a job that is sent once to the group
+/// channel, so that this channel can validate the shares on it.  The crate
+/// turns it into the standard job of this channel, with its merkle root.
+/// A group job that forbids version rolling does not restrict a standard
+/// channel, whose jobs always allow it.
+/// An active job whose `ntime_start` is below this channel's chain tip is
+/// refused (`SV2_FFI_ERR_CH_NTIME_START`), leaving the channel unchanged.
+/// `SV2_FFI_ERR_CH_JOB_ID` when the group has no such job.
+///
+/// # Safety
+/// `ch` must be a live channel and `group` a live group channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_standard_channel_on_group_channel_job(
+    ch: *mut Sv2FfiStandardChannel,
+    group: *const Sv2FfiGroupChannel,
+    job_id: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let (ch, group) = unsafe { (obj_mut(ch)?, obj(group)?) };
+            let job = group.job(job_id).ok_or(SV2_FFI_ERR_CH_JOB_ID)?.clone();
+            ch.inner.on_group_channel_job(job).map_err(err)?;
+            Ok(SV2_FFI_OK)
         })())
     })
 }

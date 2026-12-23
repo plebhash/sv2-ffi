@@ -5,25 +5,242 @@
 use binary_sv2::{B064KOwned, Seq0255Owned, U256Owned};
 use bitcoin::hashes::Hash as _;
 use bitcoin::Target;
+use bitcoin::TxOut;
 use channels_sv2::chain_tip::ChainTip;
-use channels_sv2::server::jobs::PrebuiltJob;
+use channels_sv2::outputs::deserialize_outputs;
+use channels_sv2::server::jobs::extended::ExtendedJob;
+use channels_sv2::server::jobs::standard::StandardJob;
+use channels_sv2::server::jobs::{JobOrigin, PrebuiltJob};
 use channels_sv2::server::share_accounting::{ShareAccounting, ShareValidationError, ShareValidationResult};
 use mining_sv2::ERROR_CODE_SUBMIT_SHARES_INVALID_NON_ROLLABLE_VERSION_BIT;
 
+use crate::channels::client::lay_out_job;
 use crate::channels::{
     Sv2FfiPrebuiltJob, Sv2FfiShareAccounting, SV2_FFI_ERR_SHARE_BUDGET, SV2_FFI_ERR_SHARE_DUPLICATE,
     SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE, SV2_FFI_ERR_SHARE_INVALID, SV2_FFI_ERR_SHARE_JOB_ID,
     SV2_FFI_ERR_SHARE_NO_CHAIN_TIP, SV2_FFI_ERR_SHARE_STALE, SV2_FFI_ERR_SHARE_TARGET, SV2_FFI_ERR_SHARE_VERSION,
     SV2_FFI_ERR_SHARE_VERSION_BIT, SV2_FFI_SHARE_BLOCK, SV2_FFI_SHARE_VALID,
 };
-use crate::ffi::{input, obj, output};
-use crate::SV2_FFI_ERR_INVALID;
+use crate::ffi::{input, obj, output, Sv2FfiBytes};
+use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_OK};
 
 pub mod extended;
+pub mod group;
 pub mod standard;
 
 pub use extended::*;
+pub use group::*;
 pub use standard::*;
+
+/// `origin` of a server job: built by the crate from a NewTemplate
+pub const SV2_FFI_JOB_ORIGIN_TEMPLATE: u8 = 0;
+/// `origin` of a server job: a SetCustomMiningJob of the client
+pub const SV2_FFI_JOB_ORIGIN_CUSTOM: u8 = 1;
+/// `origin` of a server job: handed over as bytes
+/// (`sv2_ffi_extended_channel_prebuilt_job()`)
+pub const SV2_FFI_JOB_ORIGIN_PREBUILT: u8 = 2;
+
+/// A job of a server extended channel or of a server group channel.  Every
+/// `Sv2FfiBytes` field points into the caller buffer passed to the function
+/// that filled the record, and is never NULL even when `len` is 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Sv2FfiServerExtendedJob {
+    pub job_id: u32,
+    /// One of `SV2_FFI_JOB_ORIGIN_*`
+    pub origin: u8,
+    /// Whether the job was built from a template, whose id is `template_id`
+    pub has_template_id: bool,
+    pub template_id: u64,
+    /// False for a future job, which has no `ntime_start` yet
+    pub has_ntime_start: bool,
+    pub ntime_start: u32,
+    pub version: u32,
+    pub version_rolling_allowed: bool,
+    pub merkle_path_count: u8,
+    /// `merkle_path_count` 32 byte hashes back to back
+    pub merkle_path: Sv2FfiBytes,
+    /// Coinbase bytes before the extranonce, as the NewExtendedMiningJob of
+    /// the job carries them
+    pub coinbase_tx_prefix: Sv2FfiBytes,
+    /// Coinbase bytes after the extranonce, as the NewExtendedMiningJob of
+    /// the job carries them
+    pub coinbase_tx_suffix: Sv2FfiBytes,
+    /// The prefix with the BIP141 marker and flag, when the coinbase has
+    /// them (its outputs include a witness commitment); a prebuilt job's
+    /// prefix as it was given
+    pub coinbase_tx_prefix_with_bip141: Sv2FfiBytes,
+    /// The suffix with the BIP141 witness, when the coinbase has one; a
+    /// prebuilt job's suffix as it was given
+    pub coinbase_tx_suffix_with_bip141: Sv2FfiBytes,
+    /// The prefix without the BIP141 marker and flag
+    pub coinbase_tx_prefix_without_bip141: Sv2FfiBytes,
+    /// The suffix without the BIP141 witness
+    pub coinbase_tx_suffix_without_bip141: Sv2FfiBytes,
+    /// The extranonce prefix the job was created under
+    pub extranonce_prefix: Sv2FfiBytes,
+    /// The coinbase outputs the crate holds for the job, in their consensus
+    /// serialization: their count, then each output.  A count of 0 (one byte)
+    /// for a prebuilt job, whose outputs stay in its suffix
+    pub coinbase_outputs: Sv2FfiBytes,
+}
+
+/// A job of a server standard channel.  Every `Sv2FfiBytes` field points
+/// into the caller buffer passed to the function that filled the record,
+/// and is never NULL even when `len` is 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Sv2FfiServerStandardJob {
+    pub job_id: u32,
+    /// One of `SV2_FFI_JOB_ORIGIN_*`
+    pub origin: u8,
+    /// Whether the job was built from a template, whose id is `template_id`
+    pub has_template_id: bool,
+    pub template_id: u64,
+    /// False for a future job, which has no `ntime_start` yet
+    pub has_ntime_start: bool,
+    pub ntime_start: u32,
+    pub version: u32,
+    pub merkle_root: [u8; 32],
+    /// The whole coinbase before the channel's extranonce
+    pub coinbase_tx_prefix: Sv2FfiBytes,
+    /// The whole coinbase after the channel's extranonce
+    pub coinbase_tx_suffix: Sv2FfiBytes,
+    /// The extranonce prefix the job was created under
+    pub extranonce_prefix: Sv2FfiBytes,
+    /// The coinbase outputs the crate holds for the job, in their consensus
+    /// serialization: their count, then each output
+    pub coinbase_outputs: Sv2FfiBytes,
+}
+
+fn origin(o: &JobOrigin) -> u8 {
+    match o {
+        JobOrigin::NewTemplate(_) => SV2_FFI_JOB_ORIGIN_TEMPLATE,
+        JobOrigin::SetCustomMiningJob(_) => SV2_FFI_JOB_ORIGIN_CUSTOM,
+        JobOrigin::Prebuilt => SV2_FFI_JOB_ORIGIN_PREBUILT,
+    }
+}
+
+/// Write `job` to `*out`, its byte fields into `buf`, as
+/// `sv2_ffi_extended_channel_active_job()` documents.
+pub(crate) fn extended_job_out(
+    job: &ExtendedJob,
+    out: &mut Sv2FfiServerExtendedJob,
+    buf: &mut [u8],
+    needed: Option<&mut u32>,
+) -> Result<i32, i32> {
+    let message = job.get_job_message();
+    let (with_prefix, with_suffix) = (
+        job.get_coinbase_tx_prefix_with_bip141(),
+        job.get_coinbase_tx_suffix_with_bip141(),
+    );
+    let (without_prefix, without_suffix) = (
+        job.get_coinbase_tx_prefix_without_bip141(),
+        job.get_coinbase_tx_suffix_without_bip141(),
+    );
+    let outputs = bitcoin::consensus::serialize(&job.get_coinbase_outputs().to_vec());
+    let hashes = job.get_merkle_path().as_slice();
+    let (merkle_path, parts) = lay_out_job(
+        hashes,
+        [
+            message.coinbase_tx_prefix.as_bytes(),
+            message.coinbase_tx_suffix.as_bytes(),
+            &with_prefix,
+            &with_suffix,
+            &without_prefix,
+            &without_suffix,
+            job.get_extranonce_prefix(),
+            &outputs,
+        ],
+        buf,
+        needed,
+    )?;
+    let template_id = job.get_origin().template_id();
+    *out = Sv2FfiServerExtendedJob {
+        job_id: job.get_job_id(),
+        origin: origin(job.get_origin()),
+        has_template_id: template_id.is_some(),
+        template_id: template_id.unwrap_or(0),
+        has_ntime_start: !job.is_future(),
+        ntime_start: job.get_ntime_start().unwrap_or(0),
+        version: job.get_version(),
+        version_rolling_allowed: job.version_rolling_allowed(),
+        merkle_path_count: hashes.len() as u8,
+        merkle_path,
+        coinbase_tx_prefix: parts[0],
+        coinbase_tx_suffix: parts[1],
+        coinbase_tx_prefix_with_bip141: parts[2],
+        coinbase_tx_suffix_with_bip141: parts[3],
+        coinbase_tx_prefix_without_bip141: parts[4],
+        coinbase_tx_suffix_without_bip141: parts[5],
+        extranonce_prefix: parts[6],
+        coinbase_outputs: parts[7],
+    };
+    Ok(SV2_FFI_OK)
+}
+
+/// Write `job` to `*out`, its byte fields into `buf`, as
+/// `sv2_ffi_standard_channel_active_job()` documents.
+pub(crate) fn standard_job_out(
+    job: &StandardJob,
+    out: &mut Sv2FfiServerStandardJob,
+    buf: &mut [u8],
+    needed: Option<&mut u32>,
+) -> Result<i32, i32> {
+    let outputs = bitcoin::consensus::serialize(&job.get_coinbase_outputs().to_vec());
+    let (_, parts) = lay_out_job(
+        &[],
+        [
+            job.get_coinbase_tx_prefix(),
+            job.get_coinbase_tx_suffix(),
+            job.get_extranonce_prefix(),
+            &outputs,
+        ],
+        buf,
+        needed,
+    )?;
+    let template_id = job.get_origin().template_id();
+    let mut merkle_root = [0u8; 32];
+    merkle_root.copy_from_slice(job.get_merkle_root().as_bytes());
+    *out = Sv2FfiServerStandardJob {
+        job_id: job.get_job_id(),
+        origin: origin(job.get_origin()),
+        has_template_id: template_id.is_some(),
+        template_id: template_id.unwrap_or(0),
+        has_ntime_start: !job.is_future(),
+        ntime_start: job.get_ntime_start().unwrap_or(0),
+        version: job.get_version(),
+        merkle_root,
+        coinbase_tx_prefix: parts[0],
+        coinbase_tx_suffix: parts[1],
+        extranonce_prefix: parts[2],
+        coinbase_outputs: parts[3],
+    };
+    Ok(SV2_FFI_OK)
+}
+
+/// A tag of a coinbase scriptSig.
+///
+/// # Safety
+/// `b` must describe readable memory.
+pub(crate) unsafe fn tag(b: &Sv2FfiBytes) -> Result<String, i32> {
+    // SAFETY: forwarded to the caller
+    let s = unsafe { b.as_slice()? };
+    core::str::from_utf8(s)
+        .map(str::to_owned)
+        .map_err(|_| SV2_FFI_ERR_INVALID)
+}
+
+/// Coinbase outputs in their consensus serialization: their count, then
+/// each output.
+///
+/// # Safety
+/// `p` must be NULL or point at `len` readable bytes.
+pub(crate) unsafe fn outputs(p: *const u8, len: u32) -> Result<Vec<TxOut>, i32> {
+    // SAFETY: forwarded to the caller
+    let bytes = unsafe { input(p, len as usize)? };
+    deserialize_outputs(bytes.to_vec()).map_err(|_| crate::channels::SV2_FFI_ERR_CH_COINBASE)
+}
 
 /// # Safety
 /// `p` must point at 32 readable bytes.

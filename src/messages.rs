@@ -1240,6 +1240,71 @@ unsafe fn to_any(m: &Sv2FfiMessage) -> Result<AnyMessage<'_>, i32> {
     }
 }
 
+/// The crates' owned NewTemplate for a record, for a channel to keep.
+///
+/// # Safety
+/// `r` must be NULL or point at a record whose byte fields describe
+/// readable memory.
+pub(crate) unsafe fn owned_new_template(
+    r: *const Sv2FfiNewTemplate,
+) -> Result<template_distribution_sv2::NewTemplateOwned, i32> {
+    // SAFETY: forwarded to the caller
+    let m = Sv2FfiMessage {
+        msg_type: SV2_FFI_MSG_NEW_TEMPLATE,
+        u: Sv2FfiMessageUnion {
+            new_template: *unsafe { r.as_ref() }.ok_or(SV2_FFI_ERR_INVALID)?,
+        },
+    };
+    // SAFETY: forwarded to the caller
+    match unsafe { to_any(&m)? } {
+        AnyMessage::TemplateDistribution(TemplateDistribution::NewTemplate(t)) => Ok(t.into_owned()),
+        _ => Err(SV2_FFI_ERR_INVALID),
+    }
+}
+
+/// The crates' owned template distribution SetNewPrevHash for a record.
+///
+/// # Safety
+/// `r` must be NULL or point at a record.
+pub(crate) unsafe fn owned_set_new_prev_hash_template(
+    r: *const Sv2FfiSetNewPrevHashTemplate,
+) -> Result<template_distribution_sv2::SetNewPrevHashOwned, i32> {
+    // SAFETY: forwarded to the caller
+    let m = Sv2FfiMessage {
+        msg_type: SV2_FFI_MSG_SET_NEW_PREV_HASH_TEMPLATE,
+        u: Sv2FfiMessageUnion {
+            set_new_prev_hash_template: *unsafe { r.as_ref() }.ok_or(SV2_FFI_ERR_INVALID)?,
+        },
+    };
+    // SAFETY: the record holds no pointer
+    match unsafe { to_any(&m)? } {
+        AnyMessage::TemplateDistribution(TemplateDistribution::SetNewPrevHash(t)) => Ok(t.into_owned()),
+        _ => Err(SV2_FFI_ERR_INVALID),
+    }
+}
+
+/// The crates' owned SetCustomMiningJob for a record.
+///
+/// # Safety
+/// `r` must be NULL or point at a record whose byte fields describe
+/// readable memory.
+pub(crate) unsafe fn owned_set_custom_mining_job(
+    r: *const Sv2FfiSetCustomMiningJob,
+) -> Result<mining_sv2::SetCustomMiningJobOwned, i32> {
+    // SAFETY: forwarded to the caller
+    let m = Sv2FfiMessage {
+        msg_type: SV2_FFI_MSG_SET_CUSTOM_MINING_JOB,
+        u: Sv2FfiMessageUnion {
+            set_custom_mining_job: *unsafe { r.as_ref() }.ok_or(SV2_FFI_ERR_INVALID)?,
+        },
+    };
+    // SAFETY: forwarded to the caller
+    match unsafe { to_any(&m)? } {
+        AnyMessage::Mining(Mining::SetCustomMiningJob(t)) => Ok(t.into_owned()),
+        _ => Err(SV2_FFI_ERR_INVALID),
+    }
+}
+
 /// The record for a decoded message.  Byte fields point into the payload
 /// the message was decoded from.
 fn to_record(msg: &AnyMessage<'_>) -> Result<Sv2FfiMessage, i32> {

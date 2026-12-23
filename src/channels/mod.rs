@@ -76,6 +76,13 @@ pub const SV2_FFI_ERR_CH_TARGET: i32 = -27;
 pub const SV2_FFI_ERR_CH_OTHER: i32 = -28;
 /// An active job whose `ntime_start` is below the chain tip's
 pub const SV2_FFI_ERR_CH_NTIME_START: i32 = -29;
+/// The extranonce and the tags do not fit the coinbase scriptSig (100
+/// bytes) next to the template's `coinbase_prefix`
+pub const SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE: i32 = -40;
+/// A group channel's job allows version rolling on a channel that does not
+pub const SV2_FFI_ERR_CH_VERSION_ROLLING: i32 = -41;
+/// A channel whose full extranonce size is not the group channel's
+pub const SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE: i32 = -42;
 
 /// The share is invalid for another reason: "invalid-share"
 pub const SV2_FFI_ERR_SHARE_INVALID: i32 = -30;
@@ -107,11 +114,7 @@ pub const SV2_FFI_ERR_SHARE_NO_CHAIN_TIP: i32 = -38;
 pub const SV2_FFI_ERR_SHARE_BUDGET: i32 = -39;
 
 /// What OpenStandardMiningChannel or OpenExtendedMiningChannel asked for,
-/// and the server's policy for the channel.  The crate's pool tag is left
-/// out on purpose: the crate adds it
-/// only to the coinbases it builds from templates, and the jobs here are
-/// prebuilt ones it uses as given, so a tag would only take scriptSig room
-/// from the extranonce at open.
+/// and the server's policy for the channel.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiChannelOpen {
@@ -144,6 +147,12 @@ pub struct Sv2FfiChannelOpen {
     /// coming on them, each with its coinbase bytes; 0 for the crate's
     /// default (16)
     pub max_past_jobs: u32,
+    /// The pool's tag (UTF-8, empty for none), which the crate writes into
+    /// the scriptSig of the coinbases it builds from templates, as
+    /// `Sv2/<pool tag>//`.  A prebuilt job is used as given and carries no
+    /// tag, but the tag still counts towards the scriptSig budget the
+    /// extranonce has to fit in at open
+    pub pool_tag: Sv2FfiBytes,
     /// Extended channels: refuse shares that roll the header version
     /// (`version-rolling-not-allowed`); false allows rolling the
     /// general-purpose bits.  Standard channels always allow it: the crate
@@ -264,6 +273,7 @@ mod tests {
             share_batch_size: 1,
             expected_shares_per_minute: 8.0,
             max_past_jobs: 4,
+            pool_tag: Sv2FfiBytes::EMPTY,
             no_version_rolling: false,
         }
     }
