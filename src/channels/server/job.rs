@@ -8,16 +8,15 @@
 //! parts.  It is a copy, and nothing done to it reaches the channel it was
 //! copied from.
 
-use channels_sv2::server::jobs::error::{ExtendedJobError, StandardJobError};
 use channels_sv2::server::jobs::extended::ExtendedJob;
 use channels_sv2::server::jobs::standard::StandardJob;
 
 use crate::channels::client::{new_extended_job, new_standard_job};
+use crate::channels::errors::{extended_job_err as extended_err, standard_job_err as standard_err};
 use crate::channels::server::{
     extended_job_out, origin_custom_job_out, origin_template_out, outputs, standard_job_out, Sv2FfiServerExtendedJob,
     Sv2FfiServerStandardJob,
 };
-use crate::channels::SV2_FFI_ERR_CH_COINBASE;
 use crate::ffi::{guard, input, obj, obj_mut, output, ret};
 use crate::messages::{
     owned_new_template, owned_set_custom_mining_job, Sv2FfiNewExtendedMiningJob, Sv2FfiNewMiningJob, Sv2FfiNewTemplate,
@@ -33,26 +32,6 @@ pub struct Sv2FfiExtendedJob {
 /// One standard job.  Opaque to C.
 pub struct Sv2FfiStandardJob {
     pub(crate) inner: StandardJob,
-}
-
-fn extended_err(e: ExtendedJobError) -> i32 {
-    match e {
-        ExtendedJobError::FailedToDeserializeCoinbase
-        | ExtendedJobError::FailedToDeserializeCoinbaseOutputs
-        | ExtendedJobError::CoinbaseInputCountMismatch
-        | ExtendedJobError::FailedToSerializeCoinbaseOutputs
-        | ExtendedJobError::FailedToSerializeCoinbasePrefix
-        | ExtendedJobError::FutureJobNotAllowed
-        | ExtendedJobError::InvalidNtimeStart => SV2_FFI_ERR_CH_COINBASE,
-    }
-}
-
-fn standard_err(e: StandardJobError) -> i32 {
-    match e {
-        StandardJobError::FailedToDeserializeCoinbaseOutputs
-        | StandardJobError::InvalidJobOrigin
-        | StandardJobError::FailedToCalculateMerkleRoot => SV2_FFI_ERR_CH_COINBASE,
-    }
 }
 
 /// Box what a constructor made, or NULL, with the status in `*status`.
@@ -79,8 +58,8 @@ pub(crate) unsafe fn hand_out<T>(r: Result<T, i32>, status: *mut i32) -> *mut T 
 /// which a found block's coinbase is assembled from, and the
 /// NewExtendedMiningJob to send, whose own coinbase bytes are without it.
 /// Nothing checks that the parts agree: they are stored as given.  Returns
-/// NULL with `*status` set: `SV2_FFI_ERR_CH_COINBASE` when the template's
-/// outputs or the added ones cannot be read.  Free with
+/// NULL with `*status` set: `SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS` when the
+/// template's outputs or the added ones cannot be read.  Free with
 /// `sv2_ffi_extended_job_free()`.
 ///
 /// # Safety

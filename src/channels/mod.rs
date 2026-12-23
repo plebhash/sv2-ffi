@@ -32,6 +32,7 @@
 use crate::ffi::{guard, Sv2FfiBytes};
 
 pub mod client;
+pub(crate) mod errors;
 pub mod extranonce;
 pub mod server;
 pub mod utils;
@@ -56,12 +57,13 @@ const _: () = assert!(SV2_FFI_PAST_PREV_HASHES == channels_sv2::PAST_PREV_HASHES
 // the first number, and tests/capi_test.c fills a channel up to both
 const _: () = assert!(channels_sv2::client::MAX_SEEN_SHARES == 4096 && channels_sv2::MIN_SEEN_SHARES_CAP == 4096);
 
-/// `max_target` is zero: "max-target-out-of-range"
+/// `max_target` of a channel being opened is zero:
+/// "max-target-out-of-range"
 pub const SV2_FFI_ERR_CH_MAX_TARGET: i32 = -20;
-/// The nominal hashrate gives no target: "invalid-nominal-hashrate"
+/// The nominal hashrate of a channel being opened gives no target:
+/// "invalid-nominal-hashrate"
 pub const SV2_FFI_ERR_CH_NOMINAL_HASHRATE: i32 = -21;
-/// More rollable bytes asked for than the allocator leaves, or an
-/// extranonce prefix + rollable size above 32 bytes:
+/// More rollable bytes asked for than the allocator leaves:
 /// "min-extranonce-size-too-large"
 pub const SV2_FFI_ERR_CH_EXTRANONCE_SIZE: i32 = -22;
 /// The allocator has no prefix left: "channel-capacity-exhausted"
@@ -71,11 +73,14 @@ pub const SV2_FFI_ERR_CH_CAPACITY: i32 = -23;
 pub const SV2_FFI_ERR_CH_JOB_ID: i32 = -24;
 /// The channel has no chain tip yet (for example before SetNewPrevHash)
 pub const SV2_FFI_ERR_CH_CHAIN_TIP: i32 = -25;
-/// The job's bytes do not form a valid coinbase
+/// A group channel's job whose bytes do not form a valid coinbase around
+/// the extranonce prefix of a client standard channel: `InvalidCoinbase`
 pub const SV2_FFI_ERR_CH_COINBASE: i32 = -26;
 /// A zero target, or (on a server channel) one above `max_target`
 pub const SV2_FFI_ERR_CH_TARGET: i32 = -27;
-/// Another channel error, or one of the crate's own invariants
+/// An error the crate has no status for here: a variant a non-exhaustive
+/// error enum gained, or a job whose extranonce prefix does not fit its
+/// record
 pub const SV2_FFI_ERR_CH_OTHER: i32 = -28;
 /// An active job whose `ntime_start` is below the chain tip's
 pub const SV2_FFI_ERR_CH_NTIME_START: i32 = -29;
@@ -89,6 +94,99 @@ pub const SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE: i32 = -42;
 /// The job was not built from what was asked for, or from what the call
 /// takes: its `origin` says what it was built from
 pub const SV2_FFI_ERR_CH_JOB_ORIGIN: i32 = -43;
+/// No job was built from that template: the crate's `TemplateIdNotFound`
+pub const SV2_FFI_ERR_CH_TEMPLATE_ID: i32 = -44;
+/// UpdateChannel's `max_target` is zero: "max-target-out-of-range"
+pub const SV2_FFI_ERR_CH_UPDATE_MAX_TARGET: i32 = -45;
+/// UpdateChannel's nominal hashrate gives no target:
+/// "invalid-nominal-hashrate"
+pub const SV2_FFI_ERR_CH_UPDATE_NOMINAL_HASHRATE: i32 = -46;
+/// An extranonce prefix that passes 32 bytes together with the channel's
+/// rollable size: the crate's `ExtranoncePrefixTooLarge`, and
+/// `NewExtranoncePrefixTooLarge` on a client channel
+pub const SV2_FFI_ERR_CH_EXTRANONCE_PREFIX_SIZE: i32 = -47;
+/// An extranonce, or a prefix, longer than an extranonce can be (32
+/// bytes): `ExceedsMaxLength`.  Also a prefix length above 32 given to
+/// these bindings, which they refuse before reading the bytes, whatever
+/// the crate would say of the other arguments
+pub const SV2_FFI_ERR_CH_EXTRANONCE_MAX_LEN: i32 = -48;
+/// The allocator's prefix bytes leave no room in its extranonce length:
+/// `PrefixExceedsTotalLength`
+pub const SV2_FFI_ERR_CH_ALLOCATOR_PREFIX_LEN: i32 = -49;
+/// An allocator with room for no channel: `ZeroMaxChannels`
+pub const SV2_FFI_ERR_CH_ALLOCATOR_ZERO_CHANNELS: i32 = -50;
+/// The job factory's `FailedToStripBip141`
+pub const SV2_FFI_ERR_CH_STRIP_BIP141: i32 = -51;
+/// `FailedToSerializeCoinbaseOutputs`
+pub const SV2_FFI_ERR_CH_SERIALIZE_OUTPUTS: i32 = -52;
+/// `FailedToSerializeCoinbasePrefix`
+pub const SV2_FFI_ERR_CH_SERIALIZE_PREFIX: i32 = -53;
+/// The job factory's `InvalidTemplate`
+pub const SV2_FFI_ERR_CH_TEMPLATE: i32 = -54;
+/// Coinbase outputs that do not deserialize:
+/// `DeserializeCoinbaseOutputsError`, `FailedToDeserializeCoinbaseOutputs`
+pub const SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS: i32 = -55;
+/// The job factory's `CoinbaseTxPrefixError`
+pub const SV2_FFI_ERR_CH_COINBASE_TX_PREFIX: i32 = -56;
+/// The job factory's `CoinbaseTxSuffixError`
+pub const SV2_FFI_ERR_CH_COINBASE_TX_SUFFIX: i32 = -57;
+/// The job factory's `CoinbaseOutputsSumOverflow`
+pub const SV2_FFI_ERR_CH_OUTPUTS_SUM_OVERFLOW: i32 = -58;
+/// The job factory's `InvalidCoinbaseOutputsSum`
+pub const SV2_FFI_ERR_CH_OUTPUTS_SUM: i32 = -59;
+/// The job factory's `ChainTipRequired`
+pub const SV2_FFI_ERR_CH_CHAIN_TIP_REQUIRED: i32 = -60;
+/// The job factory's `InvalidPrebuiltCoinbase`
+pub const SV2_FFI_ERR_CH_PREBUILT_COINBASE: i32 = -61;
+/// An extended job's `FailedToDeserializeCoinbase`
+pub const SV2_FFI_ERR_CH_DESERIALIZE_COINBASE: i32 = -62;
+/// An extended job's `CoinbaseInputCountMismatch`
+pub const SV2_FFI_ERR_CH_COINBASE_INPUT_COUNT: i32 = -63;
+/// An extended job's `FutureJobNotAllowed`
+pub const SV2_FFI_ERR_CH_FUTURE_JOB: i32 = -64;
+/// An extended job's `InvalidNtimeStart`
+pub const SV2_FFI_ERR_CH_INVALID_NTIME_START: i32 = -65;
+/// No merkle root comes out of the coinbase and the path:
+/// `FailedToCalculateMerkleRoot`
+pub const SV2_FFI_ERR_CH_MERKLE_ROOT: i32 = -66;
+/// A client extended channel's `FailedToSerializeToB064K`
+pub const SV2_FFI_ERR_CH_B064K: i32 = -67;
+/// A client extended channel's `ChannelIdMismatch`
+pub const SV2_FFI_ERR_CH_CHANNEL_ID_MISMATCH: i32 = -68;
+/// A client extended channel's `RequestIdMismatch`
+pub const SV2_FFI_ERR_CH_REQUEST_ID_MISMATCH: i32 = -69;
+/// A client extended channel's `ChainTipMismatch`
+pub const SV2_FFI_ERR_CH_CHAIN_TIP_MISMATCH: i32 = -70;
+/// Stripping BIP141: `FailedToDeserializeCoinbaseVersion`
+pub const SV2_FFI_ERR_CH_BIP141_VERSION: i32 = -71;
+/// Stripping BIP141: `FailedToDeserializeCoinbaseInputs`
+pub const SV2_FFI_ERR_CH_BIP141_INPUTS: i32 = -72;
+/// Stripping BIP141: `FailedToDeserializeCoinbaseOutputs`
+pub const SV2_FFI_ERR_CH_BIP141_OUTPUTS: i32 = -73;
+/// Stripping BIP141: `FailedToDeserializeCoinbaseLockTime`
+pub const SV2_FFI_ERR_CH_BIP141_LOCK_TIME: i32 = -74;
+/// Stripping BIP141: `FailedToDeserializeCoinbaseWitness`
+pub const SV2_FFI_ERR_CH_BIP141_WITNESS: i32 = -75;
+/// Stripping BIP141: `UnsupportedBip141Flag`
+pub const SV2_FFI_ERR_CH_BIP141_FLAG: i32 = -76;
+/// Stripping BIP141: `UnexpectedWitnessFraming`
+pub const SV2_FFI_ERR_CH_BIP141_WITNESS_FRAMING: i32 = -77;
+/// Stripping BIP141: `UnexpectedInputCount`
+pub const SV2_FFI_ERR_CH_BIP141_INPUT_COUNT: i32 = -78;
+/// Hashrate and target conversion: `DivisionByZero`
+pub const SV2_FFI_ERR_CH_HASHRATE_DIVISION_BY_ZERO: i32 = -79;
+/// Hashrate and target conversion: `NegativeInput`
+pub const SV2_FFI_ERR_CH_HASHRATE_NEGATIVE: i32 = -80;
+/// Hashrate and target conversion: `NonFiniteInput`
+pub const SV2_FFI_ERR_CH_HASHRATE_NON_FINITE: i32 = -81;
+/// Hashrate and target conversion: `ArithmeticOverflow`
+pub const SV2_FFI_ERR_CH_HASHRATE_OVERFLOW: i32 = -82;
+/// Vardiff: `HashrateToTargetError`
+pub const SV2_FFI_ERR_CH_VARDIFF_HASHRATE_TO_TARGET: i32 = -83;
+/// Vardiff: `TargetToHashrateError`
+pub const SV2_FFI_ERR_CH_VARDIFF_TARGET_TO_HASHRATE: i32 = -84;
+/// Vardiff: `TimeError`, the system clock is before the Unix epoch
+pub const SV2_FFI_ERR_CH_VARDIFF_TIME: i32 = -85;
 
 /// The share is invalid for another reason: "invalid-share"
 pub const SV2_FFI_ERR_SHARE_INVALID: i32 = -30;
@@ -231,6 +329,8 @@ pub extern "C" fn sv2_ffi_channel_error_code(status: i32) -> Sv2FfiBytes {
         let s: &'static str = match status {
             SV2_FFI_ERR_CH_MAX_TARGET => ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
             SV2_FFI_ERR_CH_NOMINAL_HASHRATE => ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_NOMINAL_HASHRATE,
+            SV2_FFI_ERR_CH_UPDATE_MAX_TARGET => ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
+            SV2_FFI_ERR_CH_UPDATE_NOMINAL_HASHRATE => ERROR_CODE_UPDATE_CHANNEL_INVALID_NOMINAL_HASHRATE,
             SV2_FFI_ERR_CH_EXTRANONCE_SIZE => ERROR_CODE_OPEN_MINING_CHANNEL_MIN_EXTRANONCE_SIZE_TOO_LARGE,
             SV2_FFI_ERR_CH_CAPACITY => ERROR_CODE_OPEN_MINING_CHANNEL_CHANNEL_CAPACITY_EXHAUSTED,
             SV2_FFI_ERR_SHARE_INVALID => ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE,
@@ -535,7 +635,7 @@ mod tests {
             // bytes that are not a coinbase are refused
             assert_eq!(
                 sv2_ffi_extended_channel_prebuilt_job(ch, &active(&prefix[..3], &suffix, 1_700_000_000), &mut second),
-                SV2_FFI_ERR_CH_COINBASE
+                SV2_FFI_ERR_CH_PREBUILT_COINBASE
             );
 
             sv2_ffi_extended_channel_free(ch);
@@ -1068,6 +1168,11 @@ mod tests {
             let std = std_new(a, &open(9, &easy), &mut status);
             assert!(!std.is_null(), "{status}");
             for (rate, expected) in rates {
+                // UpdateChannel has its own status for the same refusal
+                let expected = match expected {
+                    SV2_FFI_ERR_CH_NOMINAL_HASHRATE => SV2_FFI_ERR_CH_UPDATE_NOMINAL_HASHRATE,
+                    other => other,
+                };
                 assert_eq!(
                     sv2_ffi_extended_channel_update(ext, rate, easy.as_ptr()),
                     expected,
@@ -1384,7 +1489,7 @@ mod tests {
             assert_eq!(gid, 7);
             assert_eq!(
                 sv2_ffi_client_group_channel_full_extranonce_size(grp),
-                SV2_FFI_ERR_CH_EXTRANONCE_SIZE
+                crate::SV2_FFI_ERR_STATE
             );
 
             // Empty channel_ids query succeeds with 0
@@ -1400,7 +1505,7 @@ mod tests {
             assert_eq!(sv2_ffi_client_group_channel_add_channel_id(grp, 11, 12), SV2_FFI_OK);
             assert_eq!(
                 sv2_ffi_client_group_channel_add_channel_id(grp, 12, 16),
-                SV2_FFI_ERR_CH_EXTRANONCE_SIZE
+                SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE
             );
             assert_eq!(sv2_ffi_client_group_channel_full_extranonce_size(grp), 12);
             assert!(sv2_ffi_client_group_channel_has_channel_id(grp, 10));

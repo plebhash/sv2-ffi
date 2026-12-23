@@ -3,7 +3,6 @@
 
 use bitcoin::hashes::Hash as _;
 use channels_sv2::chain_tip::ChainTip;
-use channels_sv2::client::error::StandardChannelError;
 use channels_sv2::client::standard::{StandardChannel, StandardJob};
 use mining_sv2::SubmitSharesStandardOwned;
 
@@ -12,12 +11,10 @@ use crate::channels::client::{
     new_standard_job, set_new_prev_hash, Sv2FfiChainTip, Sv2FfiClientChannelOpen, Sv2FfiClientShareAccounting,
     Sv2FfiClientStandardJob,
 };
+use crate::channels::errors::client_standard_err as err;
 use crate::channels::extranonce::{take_prefix, Sv2FfiExtranoncePrefix};
 use crate::channels::server::{chain_tip, hash_out, le_target, user_identity};
-use crate::channels::{
-    SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID,
-    SV2_FFI_ERR_CH_NTIME_START, SV2_FFI_ERR_CH_OTHER, SV2_FFI_ERR_CH_TARGET,
-};
+use crate::channels::{SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_JOB_ID, SV2_FFI_ERR_CH_OTHER};
 use crate::ffi::{guard, input, obj, obj_mut, output, ret};
 use crate::messages::{
     Sv2FfiNewExtendedMiningJob, Sv2FfiNewMiningJob, Sv2FfiSetNewPrevHashMining, Sv2FfiSubmitSharesStandard,
@@ -27,16 +24,6 @@ use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2
 /// One client standard channel.  Opaque to C.
 pub struct Sv2FfiClientStandardChannel {
     inner: StandardChannel,
-}
-
-fn err(e: StandardChannelError) -> i32 {
-    match e {
-        StandardChannelError::JobIdNotFound => SV2_FFI_ERR_CH_JOB_ID,
-        StandardChannelError::NewExtranoncePrefixTooLarge => SV2_FFI_ERR_CH_EXTRANONCE_SIZE,
-        StandardChannelError::InvalidTarget => SV2_FFI_ERR_CH_TARGET,
-        StandardChannelError::InvalidCoinbase => SV2_FFI_ERR_CH_COINBASE,
-        StandardChannelError::JobNtimeStartBelowChainTip => SV2_FFI_ERR_CH_NTIME_START,
-    }
 }
 
 /// # Safety
@@ -482,8 +469,8 @@ pub unsafe extern "C" fn sv2_ffi_client_standard_channel_upstream_prefix_len(
 /// `upstream_prefix`.  A prefix that came from an allocator keeps the
 /// part the allocator added and its allocation; one given as bytes is
 /// replaced whole.  Jobs received before keep the bytes they were
-/// created under.  `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when the result would
-/// be too long, leaving the channel unchanged.
+/// created under.  `SV2_FFI_ERR_CH_EXTRANONCE_PREFIX_SIZE` when the result
+/// would be too long, leaving the channel unchanged.
 ///
 /// # Safety
 /// `ch` must be a live channel and `upstream_prefix` must point at `len`

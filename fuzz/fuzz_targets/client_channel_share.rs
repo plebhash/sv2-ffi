@@ -387,7 +387,7 @@ unsafe fn fuzz_group_channel(inp: &mut Input) {
                         assert_eq!(r, SV2_FFI_OK);
                         members.insert(cid);
                     }
-                    Some(_) => assert_eq!(r, SV2_FFI_ERR_CH_EXTRANONCE_SIZE),
+                    Some(_) => assert_eq!(r, sv2_ffi::SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE),
                 }
                 assert_eq!(
                     unsafe { sv2_ffi_client_group_channel_full_extranonce_size(grp) },

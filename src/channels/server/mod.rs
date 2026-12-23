@@ -342,7 +342,7 @@ pub(crate) unsafe fn tag(b: &Sv2FfiBytes) -> Result<String, i32> {
 pub(crate) unsafe fn outputs(p: *const u8, len: u32) -> Result<Vec<TxOut>, i32> {
     // SAFETY: forwarded to the caller
     let bytes = unsafe { input(p, len as usize)? };
-    deserialize_outputs(bytes.to_vec()).map_err(|_| crate::channels::SV2_FFI_ERR_CH_COINBASE)
+    deserialize_outputs(bytes.to_vec()).map_err(|_| crate::channels::SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS)
 }
 
 /// # Safety

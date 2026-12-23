@@ -5,13 +5,11 @@
 
 use bitcoin::hashes::Hash as _;
 use channels_sv2::extranonce_manager::AllocatedExtranoncePrefix;
-use channels_sv2::server::error::StandardChannelError;
-use channels_sv2::server::jobs::error::JobFactoryError;
-use channels_sv2::server::jobs::error::StandardJobError;
 use channels_sv2::server::standard::StandardChannel;
 use mining_sv2::SubmitSharesStandardOwned;
 
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
+use crate::channels::errors::server_standard_err as err;
 use crate::channels::server::job::hand_out;
 use crate::channels::server::{
     accounting, chain_tip, hash_out, le_target, origin_template_out, outputs, prebuilt, share_status, standard_job_out,
@@ -19,9 +17,7 @@ use crate::channels::server::{
 };
 use crate::channels::{
     take_allocated, Sv2FfiChannelOpen, Sv2FfiExtranoncePrefix, Sv2FfiPrebuiltJob, Sv2FfiShareAccounting,
-    SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID,
-    SV2_FFI_ERR_CH_JOB_ORIGIN, SV2_FFI_ERR_CH_MAX_TARGET, SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_NTIME_START,
-    SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE, SV2_FFI_ERR_CH_TARGET,
+    SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_JOB_ID,
 };
 use crate::ffi::{guard, input, obj, obj_mut, output, ret, Sv2FfiBytes};
 use crate::messages::{
@@ -33,29 +29,6 @@ use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2
 /// One standard channel.  Opaque to C.
 pub struct Sv2FfiStandardChannel {
     inner: StandardChannel,
-}
-
-fn err(e: StandardChannelError) -> i32 {
-    match e {
-        StandardChannelError::OpenChannelInvalidMaxTarget(_)
-        | StandardChannelError::UpdateChannelInvalidMaxTarget(_) => SV2_FFI_ERR_CH_MAX_TARGET,
-        StandardChannelError::OpenChannelInvalidNominalHashrate(_)
-        | StandardChannelError::UpdateChannelInvalidNominalHashrate(_) => SV2_FFI_ERR_CH_NOMINAL_HASHRATE,
-        StandardChannelError::InvalidTarget => SV2_FFI_ERR_CH_TARGET,
-        StandardChannelError::JobIdNotFound | StandardChannelError::TemplateIdNotFound => SV2_FFI_ERR_CH_JOB_ID,
-        StandardChannelError::ChainTipNotSet => SV2_FFI_ERR_CH_CHAIN_TIP,
-        StandardChannelError::JobNtimeStartBelowChainTip => SV2_FFI_ERR_CH_NTIME_START,
-        StandardChannelError::ExtranoncePrefixTooLarge => SV2_FFI_ERR_CH_EXTRANONCE_SIZE,
-        StandardChannelError::ScriptSigSizeTooLarge
-        | StandardChannelError::JobFactoryError(JobFactoryError::ScriptSigSizeTooLarge) => {
-            SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE
-        }
-        StandardChannelError::StandardJobError(StandardJobError::InvalidJobOrigin) => SV2_FFI_ERR_CH_JOB_ORIGIN,
-        StandardChannelError::JobFactoryError(_)
-        | StandardChannelError::StandardJobError(
-            StandardJobError::FailedToDeserializeCoinbaseOutputs | StandardJobError::FailedToCalculateMerkleRoot,
-        ) => SV2_FFI_ERR_CH_COINBASE,
-    }
 }
 
 /// # Safety
@@ -700,9 +673,9 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_set_extranonce_prefix(
 /// `upstream_prefix`, keeping the part the allocator added and the
 /// allocation itself.  Jobs created before keep the bytes they were
 /// created under.  The channel is left unchanged when the whole extranonce
-/// would exceed 32 bytes (`SV2_FFI_ERR_CH_EXTRANONCE_SIZE`) or would not
-/// fit the coinbase scriptSig (`SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE`).  A channel
-/// in a group whose full extranonce size changes with it has to be
+/// would exceed 32 bytes (`SV2_FFI_ERR_CH_EXTRANONCE_PREFIX_SIZE`) or would
+/// not fit the coinbase scriptSig (`SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE`).  A
+/// channel in a group whose full extranonce size changes with it has to be
 /// registered with the group again.
 ///
 /// # Safety
@@ -725,7 +698,7 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_set_upstream_extranonce_prefix
 }
 
 /// The id of the future job the channel built from the template
-/// `template_id`, written to `*job_id`, or `SV2_FFI_ERR_CH_JOB_ID` when it
+/// `template_id`, written to `*job_id`, or `SV2_FFI_ERR_CH_TEMPLATE_ID` when it
 /// has none.
 ///
 /// # Safety
@@ -743,7 +716,7 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_future_job_id_from_template_id
             *job_id = ch
                 .inner
                 .get_future_job_id_from_template_id(template_id)
-                .ok_or(SV2_FFI_ERR_CH_JOB_ID)?;
+                .ok_or(crate::channels::SV2_FFI_ERR_CH_TEMPLATE_ID)?;
             Ok(SV2_FFI_OK)
         })())
     })
@@ -870,11 +843,16 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_stale_job(
 /// does not leave the scriptSig room for the extranonce and the tags.  The
 /// reward outputs have to add up to the template's
 /// `coinbase_tx_value_remaining`, which is the caller's to ensure:
-/// `SV2_FFI_ERR_CH_COINBASE` otherwise, as for outputs of the template the
-/// crate cannot read.  The crate adds the values up without a check: values
-/// that pass 64 bits together wrap, or make the call `SV2_FFI_ERR_INTERNAL`
-/// in a build with overflow checks.  Only for a server that sends this channel standard
-/// jobs: for the extended job of a group the channel is in, use
+/// `SV2_FFI_ERR_CH_OUTPUTS_SUM` otherwise.
+/// `SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS` is for reward outputs, or outputs
+/// of the template, the crate cannot read, and
+/// `SV2_FFI_ERR_CH_COINBASE_TX_PREFIX` for tags too long for one push.  The
+/// crate adds the values up without a check: values that pass 64 bits
+/// together wrap, or make the call `SV2_FFI_ERR_INTERNAL` in a build with
+/// overflow checks; a wrapped sum that happens to equal
+/// `coinbase_tx_value_remaining` is `SV2_FFI_ERR_CH_OUTPUTS_SUM_OVERFLOW`.  Only for a
+/// server that sends this channel standard jobs: for the extended job of a
+/// group the channel is in, use
 /// `sv2_ffi_standard_channel_on_group_channel_job()`.
 ///
 /// # Safety
@@ -908,8 +886,8 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_on_new_template(
 /// built from the template `template_id` of `m` becomes the active job
 /// under the new chain tip, as `sv2_ffi_standard_channel_activate_job()`
 /// does for a job id, with what is said there about the tips a channel
-/// remembers.  `SV2_FFI_ERR_CH_JOB_ID` when the channel has future jobs and
-/// none from that template, the channel staying as it was.  Otherwise the
+/// remembers.  `SV2_FFI_ERR_CH_TEMPLATE_ID` when the channel has future jobs
+/// and none from that template, the channel staying as it was.  Otherwise the
 /// past jobs are cleared.  When
 /// the channel has no future job at all the tip is taken all the same and
 /// the call succeeds: the active job and the past ones go stale, and the
@@ -944,9 +922,9 @@ pub unsafe extern "C" fn sv2_ffi_standard_channel_on_set_new_prev_hash(
 /// and so are a job built from a SetCustomMiningJob, which belongs to one
 /// extended channel (`SV2_FFI_ERR_CH_JOB_ORIGIN`), and one whose coinbase
 /// bytes give no merkle root around this channel's extranonce
-/// (`SV2_FFI_ERR_CH_COINBASE`).  Nothing else of the job is checked: that
-/// it is the one sent to the group this channel is in is the caller's to
-/// see to.  A job with the id of one the channel has takes its place.
+/// (`SV2_FFI_ERR_CH_MERKLE_ROOT`).  Nothing else of the job is checked:
+/// that it is the one sent to the group this channel is in is the caller's
+/// to see to.  A job with the id of one the channel has takes its place.
 ///
 /// # Safety
 /// `ch` must be a live channel and `job` a live job.

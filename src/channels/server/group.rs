@@ -6,21 +6,17 @@
 //! `sv2_ffi_standard_channel_on_group_channel_job()`) so that the member
 //! can validate the shares on it.
 
-use channels_sv2::server::error::GroupChannelError;
 use channels_sv2::server::group::GroupChannel;
-use channels_sv2::server::jobs::error::JobFactoryError;
 use channels_sv2::server::jobs::extended::ExtendedJob;
 
 use crate::channels::client::{from_chain_tip, Sv2FfiChainTip};
+use crate::channels::errors::server_group_err as err;
 use crate::channels::server::job::hand_out;
 use crate::channels::server::{
     chain_tip, extended_job_out, origin_template_out, outputs, prebuilt, tag, Sv2FfiExtendedJob,
     Sv2FfiServerExtendedJob,
 };
-use crate::channels::{
-    Sv2FfiPrebuiltJob, SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE,
-    SV2_FFI_ERR_CH_JOB_ID, SV2_FFI_ERR_CH_NTIME_START, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE,
-};
+use crate::channels::{Sv2FfiPrebuiltJob, SV2_FFI_ERR_CH_CHAIN_TIP, SV2_FFI_ERR_CH_JOB_ID};
 use crate::ffi::{guard, input, obj, obj_mut, output, ret, Sv2FfiBytes};
 use crate::messages::{
     owned_new_template, owned_set_new_prev_hash_template, Sv2FfiNewTemplate, Sv2FfiSetNewPrevHashTemplate,
@@ -39,18 +35,6 @@ impl Sv2FfiGroupChannel {
             .get_active_job()
             .filter(|job| job.get_job_id() == job_id)
             .or_else(|| self.inner.get_future_job(job_id))
-    }
-}
-
-fn err(e: GroupChannelError) -> i32 {
-    match e {
-        GroupChannelError::FullExtranonceSizeMismatch => SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE,
-        GroupChannelError::ChainTipNotSet => SV2_FFI_ERR_CH_CHAIN_TIP,
-        GroupChannelError::TemplateIdNotFound | GroupChannelError::JobIdNotFound => SV2_FFI_ERR_CH_JOB_ID,
-        GroupChannelError::ScriptSigSizeTooLarge
-        | GroupChannelError::JobFactoryError(JobFactoryError::ScriptSigSizeTooLarge) => SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE,
-        GroupChannelError::JobNtimeStartBelowChainTip => SV2_FFI_ERR_CH_NTIME_START,
-        GroupChannelError::JobFactoryError(_) => SV2_FFI_ERR_CH_COINBASE,
     }
 }
 
@@ -436,7 +420,7 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_future_job(
 }
 
 /// The id of the future job the group built from the template
-/// `template_id`, written to `*job_id`, or `SV2_FFI_ERR_CH_JOB_ID`.
+/// `template_id`, written to `*job_id`, or `SV2_FFI_ERR_CH_TEMPLATE_ID`.
 ///
 /// # Safety
 /// `ch` must be a live group channel and `job_id` must be writable.
@@ -453,7 +437,7 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_future_job_id_from_template_id(
             *job_id = ch
                 .inner
                 .get_future_job_id_from_template_id(template_id)
-                .ok_or(SV2_FFI_ERR_CH_JOB_ID)?;
+                .ok_or(crate::channels::SV2_FFI_ERR_CH_TEMPLATE_ID)?;
             Ok(SV2_FFI_OK)
         })())
     })
@@ -496,10 +480,10 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_on_new_template(
 /// the active job, which is dropped: a group validates no shares and keeps
 /// no past jobs.  An active job needs the chain tip
 /// (`SV2_FFI_ERR_CH_CHAIN_TIP`) and an `ntime_start` no lower than the tip's
-/// (`SV2_FFI_ERR_CH_NTIME_START`); `SV2_FFI_ERR_CH_COINBASE` is a job whose
-/// bytes around the group's extranonce slot are not a coinbase transaction.
-/// The group is left unchanged on an error.  `*job_id` is the id the miners
-/// are told.
+/// (`SV2_FFI_ERR_CH_NTIME_START`); `SV2_FFI_ERR_CH_PREBUILT_COINBASE` is a
+/// job whose bytes around the group's extranonce slot are not a coinbase
+/// transaction.  The group is left unchanged on an error.  `*job_id` is the
+/// id the miners are told.
 ///
 /// # Safety
 /// `ch` must be a live group channel, `job` must point at a record whose
@@ -522,7 +506,8 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_prebuilt_job(
 
 /// SetNewPrevHash: the future job `job_id` is the group's active job under
 /// the tip `prev_hash` (32 bytes as on the wire), `nbits`, `ntime_start`,
-/// and its other future jobs are dropped.
+/// and its other future jobs are dropped.  `SV2_FFI_ERR_CH_JOB_ID` when the
+/// group has no future job `job_id`, which leaves it unchanged.
 ///
 /// # Safety
 /// `ch` must be a live group channel and `prev_hash` must point at 32
@@ -548,8 +533,8 @@ pub unsafe extern "C" fn sv2_ffi_group_channel_activate_job(
 /// SetNewPrevHash of the template distribution protocol: the future job
 /// built from the template `template_id` of `m` becomes the group's active
 /// job under the new chain tip, and the previous active job is dropped.
-/// `SV2_FFI_ERR_CH_JOB_ID` when the group has future jobs and none from
-/// that template, the tip staying as it was.  When the group has no future
+/// `SV2_FFI_ERR_CH_TEMPLATE_ID` when the group has future jobs and none
+/// from that template, the tip staying as it was.  When the group has no future
 /// job at all the tip is taken all the same and the call succeeds: the
 /// active job is dropped, and the group has none until the next one.
 ///

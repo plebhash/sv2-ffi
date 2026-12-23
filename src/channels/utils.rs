@@ -10,7 +10,6 @@ use channels_sv2::outputs::{deserialize_outputs, deserialize_template_outputs};
 use channels_sv2::target::{hash_rate_from_target, hash_rate_to_target};
 use channels_sv2::{Vardiff, VardiffState};
 
-use crate::channels::{SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_NOMINAL_HASHRATE, SV2_FFI_ERR_CH_OTHER};
 use crate::ffi::{guard, input, obj, obj_mut, output, ret, Sv2FfiBytes};
 use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
 
@@ -77,9 +76,11 @@ pub extern "C" fn sv2_ffi_extranonce_bytes_needed(max_channels: u32) -> u8 {
 
 /// The target at which a miner of `hashrate` (hashes per second) finds
 /// `shares_per_minute` shares, written to `out` (32 bytes, as on the wire).
-/// `SV2_FFI_ERR_CH_NOMINAL_HASHRATE` for a pair that gives none: a negative
-/// or not finite hashrate, or a share rate that is not positive or not
-/// finite.
+/// A pair that gives none is refused:
+/// `SV2_FFI_ERR_CH_HASHRATE_NON_FINITE` for a hashrate or a share rate that
+/// is not finite, `SV2_FFI_ERR_CH_HASHRATE_DIVISION_BY_ZERO` for a share
+/// rate of zero, and `SV2_FFI_ERR_CH_HASHRATE_NEGATIVE` for a negative
+/// hashrate or share rate.
 ///
 /// # Safety
 /// `out` must point at 32 writable bytes.
@@ -89,8 +90,8 @@ pub unsafe extern "C" fn sv2_ffi_hash_rate_to_target(hashrate: f64, shares_per_m
         ret((|| {
             // SAFETY: forwarded to the caller
             let out = unsafe { output(out, 32)? };
-            let target =
-                hash_rate_to_target(hashrate, shares_per_minute).map_err(|_| SV2_FFI_ERR_CH_NOMINAL_HASHRATE)?;
+            let target = hash_rate_to_target(hashrate, shares_per_minute)
+                .map_err(crate::channels::errors::hashrate_to_target_err)?;
             out.copy_from_slice(&target.to_le_bytes());
             Ok(SV2_FFI_OK)
         })())
@@ -99,10 +100,12 @@ pub unsafe extern "C" fn sv2_ffi_hash_rate_to_target(hashrate: f64, shares_per_m
 
 /// The hashrate (hashes per second) at which a miner finds
 /// `shares_per_minute` shares at `target` (32 bytes, as on the wire),
-/// written to `*out`.  `SV2_FFI_ERR_CH_NOMINAL_HASHRATE` for a pair that
-/// gives none: a zero target, the highest target there is (all bytes
-/// 0xff), a share rate that is zero, negative, not a number or too high
-/// for the target, or a hashrate that does not fit.
+/// written to `*out`.  A pair that gives none is refused:
+/// `SV2_FFI_ERR_CH_HASHRATE_NEGATIVE` for a share rate with the sign bit
+/// set (a negative NaN included), `SV2_FFI_ERR_CH_HASHRATE_DIVISION_BY_ZERO`
+/// for one that is zero, another NaN or too high for the target, and then
+/// `SV2_FFI_ERR_CH_HASHRATE_OVERFLOW` for a zero target, the highest target
+/// there is (all bytes 0xff), or a hashrate that does not fit.
 ///
 /// # Safety
 /// `target` must point at 32 readable bytes and `out` must be writable.
@@ -117,8 +120,8 @@ pub unsafe extern "C" fn sv2_ffi_hash_rate_from_target(
             // SAFETY: forwarded to the caller
             let (target, out) = unsafe { (input(target, 32)?, obj_mut(out)?) };
             let target: [u8; 32] = target.try_into().map_err(|_| SV2_FFI_ERR_INVALID)?;
-            *out =
-                hash_rate_from_target(target.into(), shares_per_minute).map_err(|_| SV2_FFI_ERR_CH_NOMINAL_HASHRATE)?;
+            *out = hash_rate_from_target(target.into(), shares_per_minute)
+                .map_err(crate::channels::errors::hashrate_from_target_err)?;
             Ok(SV2_FFI_OK)
         })())
     })
@@ -136,7 +139,7 @@ unsafe fn path<'a>(path: *const u8, count: u32) -> Result<Vec<&'a [u8]>, i32> {
 /// and `suffix`, and of the `path_count` hashes at `path_hashes` (32 bytes each,
 /// back to back), written to `out` (32 bytes).  The bytes have to be a
 /// coinbase transaction, with one input that spends no output:
-/// `SV2_FFI_ERR_CH_COINBASE` otherwise.
+/// `SV2_FFI_ERR_CH_MERKLE_ROOT` otherwise.
 ///
 /// # Safety
 /// `prefix`, `suffix` and `extranonce` must each point at as many readable
@@ -166,7 +169,8 @@ pub unsafe extern "C" fn sv2_ffi_merkle_root_from_path(
                     output(out, 32)?,
                 )
             };
-            let root = merkle_root_from_path(prefix, suffix, extranonce, &hashes).ok_or(SV2_FFI_ERR_CH_COINBASE)?;
+            let root = merkle_root_from_path(prefix, suffix, extranonce, &hashes)
+                .ok_or(crate::channels::SV2_FFI_ERR_CH_MERKLE_ROOT)?;
             out.copy_from_slice(&root);
             Ok(SV2_FFI_OK)
         })())
@@ -210,11 +214,16 @@ pub unsafe extern "C" fn sv2_ffi_merkle_root_from_coinbase_id(
 /// `*prefix_out_len` and `*suffix_out_len`; 0 when the coinbase carries no
 /// BIP141 data, with both lengths 0 and the buffers untouched;
 /// `SV2_FFI_ERR_OVERFLOW` when an output buffer is too short, with the
-/// lengths needed; and `SV2_FFI_ERR_CH_COINBASE` for a prefix shorter than
-/// 6 bytes, with or without BIP141 data, and for a coinbase whose BIP141
-/// data is not what a coinbase has (a flag other than 1, a number of
-/// inputs other than one, a witness that is not one item of 32 bytes, a
-/// suffix too short for it).  `prefix_out` may be `prefix`, and
+/// lengths needed; `SV2_FFI_ERR_CH_BIP141_INPUTS` for a prefix shorter than
+/// 6 bytes, with or without BIP141 data, and for one with BIP141 data that
+/// ends before its number of inputs; and, for a coinbase whose BIP141 data
+/// is not what a coinbase has, `SV2_FFI_ERR_CH_BIP141_FLAG` for a flag
+/// other than 1, `SV2_FFI_ERR_CH_BIP141_INPUT_COUNT` for a number of inputs
+/// other than one, `SV2_FFI_ERR_CH_BIP141_LOCK_TIME` for a suffix shorter
+/// than a lock time (4 bytes), `SV2_FFI_ERR_CH_BIP141_WITNESS` for one too
+/// short for the witness before it, and
+/// `SV2_FFI_ERR_CH_BIP141_WITNESS_FRAMING` for a witness that is not one
+/// item of 32 bytes.  `prefix_out` may be `prefix`, and
 /// `suffix_out` may be `suffix`: the coinbase is then stripped in place.
 ///
 /// # Safety
@@ -247,7 +256,7 @@ pub unsafe extern "C" fn sv2_ffi_try_strip_bip141(
             // SAFETY: forwarded to the caller
             let stripped =
                 unsafe { try_strip_bip141(input(prefix, prefix_len as usize)?, input(suffix, suffix_len as usize)?) }
-                    .map_err(|_| SV2_FFI_ERR_CH_COINBASE)?;
+                    .map_err(crate::channels::errors::strip_err)?;
             // SAFETY: forwarded to the caller
             let (prefix_out, suffix_out) = unsafe {
                 (
@@ -276,7 +285,8 @@ pub unsafe extern "C" fn sv2_ffi_try_strip_bip141(
 /// Writes how many there are to `*count`, and each to `out` (capacity `cap`
 /// records) when that is not NULL, its script pointing into `outputs`;
 /// `SV2_FFI_ERR_OVERFLOW` when `cap` is short of the count, with nothing
-/// written to `out`.  `SV2_FFI_ERR_CH_COINBASE` for bytes that are not that.
+/// written to `out`.  `SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS` for bytes that are
+/// not that.
 ///
 /// # Safety
 /// `outputs` must point at `len` readable bytes, `out` must be NULL or
@@ -294,7 +304,8 @@ pub unsafe extern "C" fn sv2_ffi_deserialize_outputs(
             // SAFETY: forwarded to the caller
             let (bytes, count) = unsafe { (input(outputs, len as usize)?, obj_mut(count)?) };
             *count = 0;
-            let outputs = deserialize_outputs(bytes.to_vec()).map_err(|_| SV2_FFI_ERR_CH_COINBASE)?;
+            let outputs =
+                deserialize_outputs(bytes.to_vec()).map_err(|_| crate::channels::SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS)?;
             // the count comes first, and nothing follows the last output
             let sizes: usize = outputs.iter().map(TxOut::size).sum();
             let start = bytes.len().checked_sub(sizes).ok_or(SV2_FFI_ERR_INTERNAL)?;
@@ -355,8 +366,8 @@ unsafe fn tx_outs(
 /// `coinbase_tx_outputs_count` outputs back to back without a count before
 /// them.  Each is written to `out` (capacity `cap` records) when that is
 /// not NULL, its script pointing into `outputs`; `SV2_FFI_ERR_OVERFLOW`
-/// when `cap` is short of the count.  `SV2_FFI_ERR_CH_COINBASE` for bytes
-/// that do not hold that many.
+/// when `cap` is short of the count.  `SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS`
+/// for bytes that do not hold that many.
 ///
 /// # Safety
 /// `outputs` must point at `len` readable bytes, and `out` must be NULL or
@@ -374,7 +385,7 @@ pub unsafe extern "C" fn sv2_ffi_deserialize_template_outputs(
             // SAFETY: forwarded to the caller
             let bytes = unsafe { input(outputs, len as usize)? };
             let outputs = deserialize_template_outputs(bytes.to_vec(), coinbase_tx_outputs_count)
-                .map_err(|_| SV2_FFI_ERR_CH_COINBASE)?;
+                .map_err(|_| crate::channels::SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS)?;
             let mut count = 0;
             // SAFETY: forwarded to the caller
             unsafe { tx_outs(bytes, &outputs, out, cap, &mut count) }
@@ -522,7 +533,7 @@ pub unsafe extern "C" fn sv2_ffi_vardiff_set_timestamp_of_last_update(v: *mut Sv
 }
 
 /// Start a new cycle: no shares counted, from the system clock's now.
-/// `SV2_FFI_ERR_CH_OTHER` when the clock cannot be read.
+/// `SV2_FFI_ERR_CH_VARDIFF_TIME` when the clock is before the Unix epoch.
 ///
 /// # Safety
 /// `v` must be a live vardiff state.
@@ -534,7 +545,7 @@ pub unsafe extern "C" fn sv2_ffi_vardiff_reset_counter(v: *mut Sv2FfiVardiff) ->
             unsafe { obj_mut(v)? }
                 .inner
                 .reset_counter()
-                .map_err(|_| SV2_FFI_ERR_CH_OTHER)?;
+                .map_err(crate::channels::errors::vardiff_err)?;
             Ok(SV2_FFI_OK)
         })())
     })
@@ -565,7 +576,8 @@ pub unsafe extern "C" fn sv2_ffi_vardiff_min_allowed_hashrate(v: *const Sv2FfiVa
 /// adjustment set to now; 0 when it leaves the channel as it is, which is
 /// always so within 15 seconds of the last adjustment, and also when the
 /// system clock is behind that time, which resets the counter and the
-/// time; and `SV2_FFI_ERR_CH_OTHER` when it cannot tell.
+/// time; and `SV2_FFI_ERR_CH_VARDIFF_TIME` when the system clock is before
+/// the Unix epoch.
 ///
 /// # Safety
 /// `v` must be a live vardiff state, `target` must point at 32 readable
@@ -587,7 +599,7 @@ pub unsafe extern "C" fn sv2_ffi_vardiff_try_vardiff(
             match v
                 .inner
                 .try_vardiff(hashrate, &target, shares_per_minute)
-                .map_err(|_| SV2_FFI_ERR_CH_OTHER)?
+                .map_err(crate::channels::errors::vardiff_err)?
             {
                 Some(h) => {
                     *new_hashrate = h;

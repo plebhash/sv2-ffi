@@ -18,26 +18,14 @@ use channels_sv2::extranonce_manager::{
     AllocatedExtranoncePrefix, ExtranonceAllocator, ExtranonceAllocatorError, ExtranoncePrefix, MAX_EXTRANONCE_LEN,
 };
 
-use crate::channels::{SV2_FFI_ERR_CH_CAPACITY, SV2_FFI_ERR_CH_EXTRANONCE_SIZE};
+pub(crate) use crate::channels::errors::alloc_err;
+use crate::channels::errors::prefix_err;
 use crate::ffi::{guard, input, obj, obj_mut, output, ret};
 use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_ERR_STATE, SV2_FFI_OK};
 
 /// One extranonce allocator.  Opaque to C.
 pub struct Sv2FfiExtranonceAllocator {
     pub(crate) inner: ExtranonceAllocator,
-}
-
-pub(crate) fn alloc_err(e: ExtranonceAllocatorError) -> i32 {
-    match e {
-        ExtranonceAllocatorError::CapacityExhausted => SV2_FFI_ERR_CH_CAPACITY,
-        ExtranonceAllocatorError::InvalidRollableSize => SV2_FFI_ERR_CH_EXTRANONCE_SIZE,
-        // what a constructor refuses: lengths that do not fit, and an
-        // allocator with room for no channel
-        ExtranonceAllocatorError::ExceedsMaxLength | ExtranonceAllocatorError::PrefixExceedsTotalLength => {
-            SV2_FFI_ERR_CH_EXTRANONCE_SIZE
-        }
-        ExtranonceAllocatorError::ZeroMaxChannels => SV2_FFI_ERR_CH_CAPACITY,
-    }
 }
 
 /// Create an allocator for extranonces of `total_extranonce_len` bytes
@@ -57,12 +45,13 @@ pub(crate) fn alloc_err(e: ExtranonceAllocatorError) -> i32 {
 /// a prefix a client has searched before unlikely to come up again on an
 /// index: one time in 256^`random_len`, so with 0 prefixes differ by their
 /// index alone.  Returns NULL with `*status` set: `SV2_FFI_ERR_INVALID` for
-/// a NULL `seed`, `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` when
-/// `total_extranonce_len` is above 32 or the prefix, the index and the
-/// random bytes do not fit in it, and `SV2_FFI_ERR_CH_CAPACITY` when
-/// `max_channels` is 0.  A `local_prefix_len` above 32 is
-/// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` before anything else is looked at, the
-/// prefix included.  Free with
+/// a NULL `seed`, `SV2_FFI_ERR_CH_EXTRANONCE_MAX_LEN` when
+/// `total_extranonce_len` is above 32,
+/// `SV2_FFI_ERR_CH_ALLOCATOR_ZERO_CHANNELS` when `max_channels` is 0, and
+/// `SV2_FFI_ERR_CH_ALLOCATOR_PREFIX_LEN` when the prefix, the index and the
+/// random bytes do not fit in `total_extranonce_len`.  A `local_prefix_len`
+/// above 32 is `SV2_FFI_ERR_CH_EXTRANONCE_MAX_LEN` before anything else is
+/// looked at, the prefix included.  Free with
 /// `sv2_ffi_extranonce_allocator_free()`.
 ///
 /// # Safety
@@ -431,7 +420,7 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_upstream_prefix(
 /// on every prefix starts with the `len` bytes at `upstream_prefix`.  The
 /// local prefix, the index, the random bytes and the rollable size stay as
 /// they are, so the whole extranonce grows or shrinks with the upstream's
-/// part; `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` leaves the allocator unchanged
+/// part; `SV2_FFI_ERR_CH_EXTRANONCE_MAX_LEN` leaves the allocator unchanged
 /// when it would exceed 32 bytes.  The prefixes already handed out are not
 /// touched: each channel is told with its own
 /// `_set_upstream_extranonce_prefix()`, a group channel of its new size,
@@ -451,9 +440,7 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_set_upstream_prefix(
         ret((|| {
             // SAFETY: forwarded to the caller
             let (a, prefix) = unsafe { (obj_mut(a)?, input(upstream_prefix, len as usize)?) };
-            a.inner
-                .set_upstream_prefix(prefix.to_vec())
-                .map_err(|_| SV2_FFI_ERR_CH_EXTRANONCE_SIZE)?;
+            a.inner.set_upstream_prefix(prefix.to_vec()).map_err(alloc_err)?;
             Ok(SV2_FFI_OK)
         })())
     })
@@ -524,7 +511,7 @@ fn hand_out(
 /// `p` must point at `len` readable bytes, or be NULL when `len` is 0.
 unsafe fn bounded<'a>(p: *const u8, len: u32) -> Result<&'a [u8], i32> {
     if len > MAX_EXTRANONCE_LEN as u32 {
-        return Err(SV2_FFI_ERR_CH_EXTRANONCE_SIZE);
+        return Err(crate::channels::SV2_FFI_ERR_CH_EXTRANONCE_MAX_LEN);
     }
     // SAFETY: forwarded to the caller
     unsafe { input(p, len as usize) }
@@ -605,8 +592,8 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_allocator_allocate_standard(
 /// of OpenExtendedMiningChannel.Success, OpenStandardMiningChannel.Success
 /// or SetExtranoncePrefix.  It holds no index in any allocator, and only
 /// client channels take it.  Returns NULL with `*status` set to
-/// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` for more than 32 bytes, which are not
-/// read.  Free with `sv2_ffi_extranonce_prefix_free()`, also after a
+/// `SV2_FFI_ERR_CH_EXTRANONCE_MAX_LEN` for more than 32 bytes, which are
+/// not read.  Free with `sv2_ffi_extranonce_prefix_free()`, also after a
 /// channel has taken it.
 ///
 /// # Safety
@@ -624,7 +611,7 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_prefix_from_wire(
         let r = (|| {
             // SAFETY: forwarded to the caller
             let bytes = unsafe { bounded(prefix, len)? };
-            let prefix = ExtranoncePrefix::from_wire(bytes.to_vec()).map_err(|_| SV2_FFI_ERR_CH_EXTRANONCE_SIZE)?;
+            let prefix = ExtranoncePrefix::from_wire(bytes.to_vec()).map_err(prefix_err)?;
             let inner = Some(Prefix::Plain(prefix));
             Ok(Box::into_raw(Box::new(Sv2FfiExtranoncePrefix { inner })))
         })();
@@ -731,7 +718,7 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_prefix_from_allocated(p: *mut Sv2Ffi
 /// bytes at `upstream_prefix`, keeping what follows it and the index in
 /// the allocator.  A prefix from `sv2_ffi_extranonce_prefix_from_wire()` is
 /// upstream bytes alone, so all of it is replaced.
-/// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` leaves the prefix unchanged when it
+/// `SV2_FFI_ERR_CH_EXTRANONCE_MAX_LEN` leaves the prefix unchanged when it
 /// would exceed 32 bytes, and `SV2_FFI_ERR_INVALID` is for an allocated
 /// prefix, which the crate has no such call for (see
 /// `sv2_ffi_extranonce_prefix_from_allocated()`).  The prefix of a channel
@@ -753,9 +740,7 @@ pub unsafe extern "C" fn sv2_ffi_extranonce_prefix_set_upstream_prefix(
             match p.inner.as_mut().ok_or(SV2_FFI_ERR_STATE)? {
                 Prefix::Allocated(_) => Err(SV2_FFI_ERR_INVALID),
                 Prefix::Plain(prefix) => {
-                    prefix
-                        .set_upstream_prefix(bytes)
-                        .map_err(|_| SV2_FFI_ERR_CH_EXTRANONCE_SIZE)?;
+                    prefix.set_upstream_prefix(bytes).map_err(prefix_err)?;
                     Ok(SV2_FFI_OK)
                 }
             }

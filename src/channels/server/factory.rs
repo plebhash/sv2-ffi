@@ -4,14 +4,13 @@
 //! channel has a factory of its own for the jobs it builds.
 
 use binary_sv2::B0255Owned;
-use channels_sv2::server::jobs::error::JobFactoryError;
 use channels_sv2::server::jobs::factory::JobFactory;
 
+use crate::channels::errors::factory_err as err;
 use crate::channels::server::job::hand_out;
 use crate::channels::server::{
     chain_tip, custom_job_out, outputs, prebuilt, tag, Sv2FfiExtendedJob, Sv2FfiPrebuiltJob, Sv2FfiStandardJob,
 };
-use crate::channels::{SV2_FFI_ERR_CH_COINBASE, SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE};
 use crate::ffi::{guard, input, obj, obj_mut, output, ret, Sv2FfiBytes};
 use crate::messages::{owned_new_template, owned_set_custom_mining_job, Sv2FfiNewTemplate, Sv2FfiSetCustomMiningJob};
 use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW};
@@ -19,23 +18,6 @@ use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW};
 /// One job factory.  Opaque to C.
 pub struct Sv2FfiJobFactory {
     inner: JobFactory,
-}
-
-fn err(e: JobFactoryError) -> i32 {
-    match e {
-        JobFactoryError::ScriptSigSizeTooLarge => SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE,
-        JobFactoryError::FailedToStripBip141
-        | JobFactoryError::FailedToSerializeCoinbaseOutputs
-        | JobFactoryError::FailedToSerializeCoinbasePrefix
-        | JobFactoryError::InvalidTemplate(_)
-        | JobFactoryError::DeserializeCoinbaseOutputsError
-        | JobFactoryError::CoinbaseTxPrefixError
-        | JobFactoryError::CoinbaseTxSuffixError
-        | JobFactoryError::CoinbaseOutputsSumOverflow
-        | JobFactoryError::InvalidCoinbaseOutputsSum
-        | JobFactoryError::ChainTipRequired
-        | JobFactoryError::InvalidPrebuiltCoinbase => SV2_FFI_ERR_CH_COINBASE,
-    }
 }
 
 /// Create a job factory, which tags the coinbase scriptSigs it builds
@@ -96,8 +78,8 @@ pub unsafe extern "C" fn sv2_ffi_job_factory_free(f: *mut Sv2FfiJobFactory) {
 /// The push of the factory's tag as it goes into a scriptSig: the
 /// OP_PUSHBYTES opcode, then `Sv2/<pool tag>/<miner tag>/`, written to
 /// `out` (capacity `cap`).  Returns its length, `SV2_FFI_ERR_OVERFLOW` when
-/// `cap` is short of it, or `SV2_FFI_ERR_CH_COINBASE` for tags that make it
-/// longer than the 75 bytes one such opcode pushes.
+/// `cap` is short of it, or `SV2_FFI_ERR_CH_COINBASE_TX_PREFIX` for tags
+/// that make it longer than the 75 bytes one such opcode pushes.
 ///
 /// # Safety
 /// `f` must be a live factory and `out` must point at `cap` writable bytes.
@@ -188,10 +170,13 @@ pub unsafe extern "C" fn sv2_ffi_job_factory_fits_script_sig_budget(
 /// outputs that pay the reward, their count first) are added to the
 /// template's own, and have to add up to the template's
 /// `coinbase_tx_value_remaining`, which is the caller's to ensure:
-/// `SV2_FFI_ERR_CH_COINBASE` otherwise (the crate adds the values up without
-/// a check: values that pass 64 bits together wrap, or make the call
-/// `SV2_FFI_ERR_INTERNAL` in a build with overflow checks), as for a
-/// template the crate cannot build a coinbase from, tags too long for one push among them
+/// `SV2_FFI_ERR_CH_OUTPUTS_SUM` otherwise (the crate adds the values up
+/// without a check: values that pass 64 bits together wrap, or make the
+/// call `SV2_FFI_ERR_INTERNAL` in a build with overflow checks; a wrapped
+/// sum that equals `coinbase_tx_value_remaining` passes here).
+/// `SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS` is for reward outputs, or outputs
+/// of the template, the crate cannot read, and
+/// `SV2_FFI_ERR_CH_COINBASE_TX_PREFIX` for tags too long for one push
 /// (`sv2_ffi_job_factory_pool_miner_tag()`).  `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE`
 /// when the template's `coinbase_prefix`, the tags and the extranonce do
 /// not fit the scriptSig.  `SV2_FFI_ERR_OVERFLOW` when an output buffer is
@@ -261,9 +246,11 @@ pub unsafe extern "C" fn sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix(
 /// `sv2_ffi_job_factory_new_coinbase_tx_prefix_and_suffix()`, with the
 /// same obligation.  `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the template's
 /// `coinbase_prefix`, the tags and the extranonce do not fit the
-/// scriptSig, and `SV2_FFI_ERR_CH_COINBASE` for outputs that do not add up
-/// or that the crate cannot read, and for tags too long for one push.
-/// `SV2_FFI_ERR_INVALID` for a token over 255 bytes.
+/// scriptSig, `SV2_FFI_ERR_CH_OUTPUTS_SUM` for outputs that do not add up,
+/// `SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS` for outputs the crate cannot read,
+/// `SV2_FFI_ERR_CH_COINBASE_TX_PREFIX` for tags too long for one push, and
+/// `SV2_FFI_ERR_CH_SERIALIZE_OUTPUTS` for outputs that pass 64 KiB
+/// together.  `SV2_FFI_ERR_INVALID` for a token over 255 bytes.
 ///
 /// # Safety
 /// `f` must be a live factory, `token` must point at `token_len` readable
@@ -356,13 +343,20 @@ unsafe fn tip(
 /// Any other needs the chain tip, whose `ntime_start` the job gets:
 /// `prev_hash` (32 bytes), `nbits` and `ntime_start`, or a NULL `prev_hash`
 /// for none.  The job's id is the factory's next.  Returns NULL with
-/// `*status` set: `SV2_FFI_ERR_CH_COINBASE` for outputs that do not add up
-/// or that the crate cannot read, for a template that is not a future one
-/// without a chain tip, and for a coinbase too long for the job's message
-/// (64 KiB on either side of the extranonce);
-/// `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the
-/// template's `coinbase_prefix`, the tags and the extranonce do not fit
-/// the scriptSig.  Free the job with `sv2_ffi_extended_job_free()`.
+/// `*status` set: `SV2_FFI_ERR_CH_OUTPUTS_SUM` for outputs that do not add
+/// up, `SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS` for outputs the crate cannot
+/// read, `SV2_FFI_ERR_CH_CHAIN_TIP_REQUIRED` for a template that is not a
+/// future one without a chain tip, `SV2_FFI_ERR_CH_COINBASE_TX_PREFIX` for
+/// tags too long for one push, `SV2_FFI_ERR_CH_COINBASE_TX_SUFFIX` for a
+/// coinbase that passes 64 KiB after the extranonce, and
+/// `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when the template's `coinbase_prefix`,
+/// the tags and the extranonce do not fit the scriptSig.  Free the job with
+/// `sv2_ffi_extended_job_free()`.
+///
+/// A call the crate refuses after the outputs added up has taken the
+/// factory's next job id all the same, so ids can skip; the same goes for
+/// `sv2_ffi_job_factory_new_standard_job()` and, once its outputs were read,
+/// `sv2_ffi_job_factory_new_extended_job_from_custom_job()`.
 ///
 /// # Safety
 /// `f` must be a live factory, `prev_hash` must be NULL or point at 32
@@ -421,7 +415,8 @@ pub unsafe extern "C" fn sv2_ffi_job_factory_new_extended_job(
 /// Build a standard job from `template`, as
 /// `sv2_ffi_job_factory_new_extended_job()` builds an extended one: here
 /// the extranonce prefix is the whole extranonce, and the job carries the
-/// merkle root the crate computes with it.  Free the job with
+/// merkle root the crate computes with it, so no length of the coinbase
+/// is refused (`SV2_FFI_ERR_CH_COINBASE_TX_SUFFIX`).  Free the job with
 /// `sv2_ffi_standard_job_free()`.
 ///
 /// # Safety
@@ -471,8 +466,10 @@ pub unsafe extern "C" fn sv2_ffi_job_factory_new_standard_job(
 /// message is taken as validated, but for the length of its
 /// `coinbase_prefix`: `SV2_FFI_ERR_CH_SCRIPT_SIG_SIZE` when it and
 /// `full_extranonce_size` do not fit the scriptSig.
-/// `SV2_FFI_ERR_CH_COINBASE` for outputs the crate cannot read, and for a
-/// coinbase too long for the job's message.  Free the job with
+/// `SV2_FFI_ERR_CH_DESERIALIZE_OUTPUTS` for outputs the crate cannot read,
+/// and `SV2_FFI_ERR_CH_COINBASE_TX_PREFIX` or
+/// `SV2_FFI_ERR_CH_COINBASE_TX_SUFFIX` for a coinbase too long for the
+/// job's message, before the extranonce or after it.  Free the job with
 /// `sv2_ffi_extended_job_free()`.
 ///
 /// # Safety
@@ -516,10 +513,11 @@ pub unsafe extern "C" fn sv2_ffi_job_factory_new_extended_job_from_custom_job(
 /// does for `sv2_ffi_extended_channel_prebuilt_job()`: the bytes and fields
 /// of `job` go into its NewExtendedMiningJob as given, with the factory's
 /// next job id and what it says of version rolling.  Without an
-/// `ntime_start` the job is a future one.  `SV2_FFI_ERR_CH_COINBASE` when
-/// the bytes around `full_extranonce_size` zero bytes are no coinbase
-/// transaction.  The crate allocates `full_extranonce_size` bytes to find
-/// that out, before it checks anything: a size no extranonce has (above
+/// `ntime_start` the job is a future one.
+/// `SV2_FFI_ERR_CH_PREBUILT_COINBASE` when the bytes around
+/// `full_extranonce_size` zero bytes are no coinbase transaction.  The
+/// crate allocates `full_extranonce_size` bytes to find that out, before it
+/// checks anything: a size no extranonce has (above
 /// `SV2_FFI_MAX_EXTRANONCE_LEN`) is the caller's to keep out.  Free the job
 /// with `sv2_ffi_extended_job_free()`.
 ///

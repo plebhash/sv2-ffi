@@ -103,7 +103,9 @@ pub const SV2_FFI_ERR_INVALID: i32 = -3;
 pub const SV2_FFI_ERR_CRYPTO: i32 = -4;
 /// The call does not fit the session's state: a handshake step out of
 /// order, a message before the handshake completed, or a session a failure
-/// ended.  Also an extranonce prefix object a channel has already taken
+/// ended.  Also an extranonce prefix object a channel has already taken,
+/// and a client group channel asked for a full extranonce size it does not
+/// have yet
 pub const SV2_FFI_ERR_STATE: i32 = -5;
 /// A certificate's signature does not verify: it was not signed by this
 /// authority key for the static key it is presented with.  Either key can
